@@ -55,6 +55,53 @@ export function readableColor(hex) {
   return "#" + hx(lift(r)) + hx(lift(g)) + hx(lift(b));
 }
 
+// Elapsed time for the server-uptime counter. H:MM:SS, gaining a day count
+// once it passes 24 h — these servers are left running for weeks.
+export function fmtUptime(sec) {
+  const t = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const pad = (n) => String(n).padStart(2, "0");
+  const hms = Math.floor((t % 86400) / 3600) + ":" + pad(Math.floor((t % 3600) / 60)) + ":" + pad(t % 60);
+  const days = Math.floor(t / 86400);
+  return days ? days + "d " + hms : hms;
+}
+
+// ---- continue-watching pointer -------------------------------------------
+// Which VOD to offer resuming. Saved positions (ts.pos.<stem>) carry no
+// timestamp of their own, so "the most recent one" cannot be derived from
+// them; the pointer is written alongside every save instead. It holds a vod
+// id, and is dropped the moment that VOD's position is — finishing a video,
+// bailing out inside the first 10 seconds, or clearing its history all leave
+// nothing to continue.
+// A list rather than a single id, newest first: finishing the VOD on top
+// should fall back to the next one still left partway through, not blank the
+// shortcut while four half-watched VODs remain.
+const RESUME_KEY = "ts.resume";
+const RESUME_CAP = 24;
+
+export function resumeList() {
+  try {
+    const raw = JSON.parse(lsGet(RESUME_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function markResume(id) {
+  const list = resumeList();
+  if (list[0] === id) return; // already on top — no write every five seconds
+  lsSet(RESUME_KEY, JSON.stringify([id, ...list.filter((x) => x !== id)].slice(0, RESUME_CAP)));
+}
+
+// No argument empties the list outright (Reset history); an id removes just
+// that VOD, so resetting some other row leaves the rest of the order intact.
+export function dropResume(id) {
+  if (id === undefined) { lsDel(RESUME_KEY); return; }
+  const list = resumeList().filter((x) => x !== id);
+  if (list.length) lsSet(RESUME_KEY, JSON.stringify(list));
+  else lsDel(RESUME_KEY);
+}
+
 // VOD stems start with a bracketed stream date: "[M-D-YY] streamer - title",
 // month first, not zero-padded, optionally "[..]-N" for the Nth stream that day.
 const STEM_DATE_RE = /^\[(\d{1,2})-(\d{1,2})-(\d{2}|\d{4})\](?:-(\d{1,3}))?/;

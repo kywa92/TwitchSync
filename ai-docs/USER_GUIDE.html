@@ -444,6 +444,25 @@ python3 server.py --port 9000 --no-open</code></pre>
   </tr>
 </table>
 
+<h3>Videos with the chat burned in</h3>
+
+<p>Not everything under <em>Unpaired files</em> is actually missing something. If you rendered the chat <em>into</em> the video, no <code>.json</code> exists and none ever will &mdash; but the video still belongs in your library, not in a list of problems.</p>
+
+<p>The <strong>&#8942;</strong> button in the top-right corner of an unpaired video opens a menu with <strong>Chat is burned into the video</strong>. Choosing it moves the video up into the library proper, tagged with a <em>Burned chat</em> chip. Its streamer and title are read from the filename, and its length is measured once with ffprobe, so it sorts and filters beside everything else. Playing it opens the video full-width with no chat column, the same as any unpaired video.</p>
+
+<p>The mark is stored by the app in <code>burned-chat.json</code>, not in your browser, so it survives restarts and holds in every browser you open the library from. The same <strong>&#8942;</strong> menu on the moved row offers <strong>Not burned in &mdash; move back to unpaired</strong> if you change your mind. A lone <code>.json</code> has no menu: there is no video for a chat to have been burned into.</p>
+
+<h3>Continue watching</h3>
+
+<p>The VOD you last left partway through is pinned in its own tinted strip at the very top of the page, above the list, showing its thumbnail, where you stopped, and how much is left. Click it to drop straight back in.</p>
+
+<p>It is a <em>duplicate</em>, not a move: that VOD still sits in its usual place in the list below, with the <em>Last played</em> chip it always had. The strip is deliberately outside the list, so <strong>sorting and filtering never move or hide it</strong> — it stays put even when the filters match nothing at all.</p>
+
+<p>It clears itself once you finish that VOD, falling back to the next one you still have progress in, and the &#8634; on the strip forgets that VOD outright. Nothing appears until you have actually left something unfinished: stopping inside the first 10&nbsp;seconds saves no position, so the shortcut never points at a video you barely opened. <em>Reset history</em> clears it along with everything else.</p>
+
+<div class="callout tip"><p class="label">Tip</p>
+<p>The top-right corner shows the running app version, its build date, and <strong>how long the server answering this page has been up</strong> &mdash; <em>v1.1 &middot; Sep 13, 2026 &middot; up 2:14:09</em>, counting as you watch. If you run more than one instance (different ports), this is the uptime of the one <em>this</em> tab is talking to; hover it for that instance&rsquo;s port and exact start time. A small number is the giveaway that the server restarted &mdash; and a large one, that it has been running since before a change you made.</p></div>
+
 <p>Sorting and filtering are remembered between sessions. If a saved filter no longer matches anything — you filtered by a streamer whose VODs live on a NAS that isn&rsquo;t mounted right now — the library shows everything instead of an empty page, and quietly re-applies the filter when those VODs come back.</p>
 
 <div class="callout tip"><p class="label">Note</p>
@@ -929,13 +948,15 @@ python3 server.py --port 9000 --no-open</code></pre>
   <tr><td><code>thumb-cache/</code></td><td>Generated library thumbnails. Safe to delete — they regenerate on demand.</td></tr>
   <tr><td><code>emote-cache/</code></td><td>BTTV/7TV emotes downloaded by <code>--sync-emotes</code>, plus a manifest. Safe to delete; chat then falls back to each VOD&rsquo;s embedded emotes only.</td></tr>
   <tr><td><code>chat-check.json</code></td><td>Cached verdicts from the chat/VOD pairing check. Safe to delete — everything is simply re-checked next start.</td></tr>
+  <tr><td><code>burned-chat.json</code></td><td>Which VODs you marked as having their chat burned into the picture. Delete it and they all return to <em>Unpaired files</em>.</td></tr>
   <tr><td><code>mute-scan.json</code></td><td>Cached muted-audio stretches per VOD. Safe to delete, but the library then has to be re-scanned from scratch, which is the slow one.</td></tr>
   <tr><td><code>&lt;VOD&nbsp;name&gt;.mp4</code></td><td>A gameplay video. Appears in the library when its <code>.json</code> twin exists.</td></tr>
   <tr><td><code>&lt;VOD&nbsp;name&gt;.json</code></td><td>The matching chat log with embedded emotes/badges.</td></tr>
   <tr><td><code>&lt;VOD&nbsp;name&gt;&nbsp;-&nbsp;CHAT.mp4</code></td><td>TwitchDownloader&rsquo;s rendered chat video. Ignored by the app; safe to delete.</td></tr>
   <tr><td><code>README.md</code></td><td>Short project overview for the repository.</td></tr>
-  <tr><td><code>USER_GUIDE.html</code></td><td>This document.</td></tr>
-  <tr><td><code>example.png</code></td><td>The original design reference screenshot for the player layout.</td></tr>
+  <tr><td><code>ai-docs/</code></td><td>Documentation and session reports. Kept out of git apart from this guide.</td></tr>
+  <tr><td><code>ai-plans/</code></td><td>Design and implementation plans written before each round of work. Kept out of git.</td></tr>
+  <tr><td><code>ai-docs/USER_GUIDE.html</code></td><td>This document.</td></tr>
   <tr><td><code>.gitignore</code>, <code>.gitattributes</code>, <code>LICENSE</code></td><td>Repository housekeeping — the ignore rules keep the multi-gigabyte media files out of git.</td></tr>
 </table>
 

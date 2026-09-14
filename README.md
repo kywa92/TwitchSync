@@ -1,8 +1,8 @@
 # TwitchSync
 A browser based web app (naturally cross platform) that allows rich playback of Twitch VODs and JSON chat logs that are downloaded using the open source [TwitchDownloader](https://github.com/lay295/TwitchDownloader) tool (CLI or GUI).
 
-**📖 Full documentation:** open [USER_GUIDE.html](USER_GUIDE.html) in a browser — a detailed
-guide to setup, the library, every player control, and troubleshooting.
+**📖 Full documentation:** open [ai-docs/USER_GUIDE.html](ai-docs/USER_GUIDE.html) in a browser
+— a detailed guide to setup, the library, every player control, and troubleshooting.
 
 On first run, point TwitchSync at your library of [TwitchDownloader](https://github.com/lay295/TwitchDownloader) VOD mp4 files and associated json chat files. TwitchSync serves a small local site listing every VOD it finds, and a player with the VOD video on the left, a Twitch style chat column on the right, and one set of controls at the bottom. Chat is rendered in HTML straight from the chat JSON and tied to the video clock, so scrubbing anywhere instantly shows the chat from that moment. TwitchSync can read both local and remote (NAS/network storage) libraries. 
 
@@ -56,6 +56,14 @@ listed under **Unpaired files** at the bottom of the library (and printed on
 startup). Unpaired videos still play — with the chat column hidden — so a
 download whose chat JSON never arrived is still watchable.
 
+Some of those are not missing anything: a VOD whose chat was rendered *into*
+the picture will never have a JSON. The **⋮** menu on an unpaired video marks
+it **chat is burned into the video**, which moves it into the library proper
+with a *Burned chat* chip, taking its streamer and title from the filename and
+its duration from one ffprobe. The mark lives in `burned-chat.json` beside the
+app, so it holds across browsers and restarts, and the same menu on the moved
+row puts it back.
+
 ## Browsing the library
 
 - **Sort by** date, file size, duration, streamer, or game, in either
@@ -64,6 +72,11 @@ download whose chat JSON never arrived is still watchable.
 - **Filter** by streamer and by game. Both are multi-select, so
   "Counter-Strike *or* Escape from Tarkov" is one click each, and the game list
   includes anything a VOD's chapters switched into, not just its main category.
+- **Continue watching** — the VOD you last left partway through is pinned as a
+  shortcut above the list, showing where you stopped and how much is left. It
+  stays put whatever the sort or filters are (the same VOD still appears in its
+  usual place below), disappears once you finish that VOD — falling back to the
+  next one you have progress in — and the ↺ on it forgets that VOD entirely.
 - Rows show a thumbnail, streamer, game, duration, size, and a progress bar for
   anything part-watched. The ↺ on a row clears just that VOD's history;
   **Reset history** clears them all.
@@ -181,6 +194,19 @@ mute-scan.json keyed to each file, so a VOD is only ever read once; whichever
 VOD you open jumps to the front of the queue while the rest of the library is
 crawled one file at a time in the background. Needs ffmpeg — without it the
 feature is simply absent.
+
+## Watching what ffmpeg is doing
+
+Every ffmpeg and ffprobe run is announced as it *starts*, not only when it
+finishes, so a busy CPU is explainable from the console:
+
+```
+ffmpeg #12 mute scan: [9-6-26] summit1g - chillin.mp4 (47.0 GB)  start
+ffmpeg #12 mute scan: [9-6-26] summit1g - chillin.mp4 (47.0 GB)  done in 382.1s
+```
+
+Jobs are numbered because several can overlap (thumbnails run two at a time), so
+a `start` line with no matching end line is the job still running.
 
 ## How it works
 

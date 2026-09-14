@@ -1,11 +1,12 @@
 // Bootstrap: routing between the library picker and the player, lifecycle.
 
-import { setupLibrary, renderLibrary, renderOrphans, renderFolders, showNotice,
-         setChatCheck, renderCheckChip, scrollToVod } from "./library.js";
+import { setupLibrary, renderLibrary, renderOrphans, renderResume, renderFolders,
+         showNotice, setChatCheck, renderCheckChip, scrollToVod } from "./library.js";
 import { Player } from "./player.js";
 import { Chat, setupChatSettings } from "./chat.js";
 import { sortVods, currentSortBy, currentSortDir, distinctFilterValues,
-         vodMatchesFilters, readFilter, fmtDate, lsGet, lsSet } from "./util.js";
+         vodMatchesFilters, readFilter, fmtDate, fmtUptime, lsGet, lsSet,
+         resumeList } from "./util.js";
 import { setThumbsPaused, setThumbsServerGen } from "./thumbs.js";
 
 const state = {
@@ -65,14 +66,41 @@ async function fetchAll() {
   return folders;
 }
 
-// "v1.1 · Aug 12, 2026" at the page's top right; the server derives the date
-// from its source files' mtimes at startup.
+// "v1.1 · Aug 12, 2026 · up 2:14:09" at the page's top right; the server
+// derives the build date from its source files' mtimes at startup.
 function setVersionTag(raw) {
   if (!raw || !raw.version) return; // older server — leave the tag hidden
   const tag = document.getElementById("version-tag");
   tag.textContent = "v" + raw.version +
     (raw.buildMtime ? " · " + fmtDate(raw.buildMtime) : "");
+  if (Number.isFinite(raw.uptimeSec)) showUptime(tag, raw);
   tag.hidden = false;
+}
+
+let uptimeTimer = null;
+
+// How long the server answering *this* page has been up. Several instances run
+// at once on different ports, so the number says which one you are looking at —
+// and a small one is the giveaway that it restarted since you last changed
+// something. Re-anchored on every library fetch, so a restart is picked up.
+function showUptime(tag, raw) {
+  const el = document.createElement("span");
+  el.id = "uptime";
+  // Ticked from performance.now(), which is monotonic: an NTP correction or a
+  // sleeping laptop can't make the counter jump or run backwards.
+  const base = raw.uptimeSec * 1000;
+  const anchor = performance.now();
+  if (Number.isFinite(raw.startedAt)) {
+    el.title = "Server on port " + (location.port || "80") + " started " +
+      new Date(raw.startedAt * 1000).toLocaleString();
+  }
+  const tick = () => {
+    el.textContent = "up " + fmtUptime((base + (performance.now() - anchor)) / 1000);
+  };
+  tick();
+  tag.append(document.createTextNode(" · "), el);
+  clearInterval(uptimeTimer);
+  uptimeTimer = setInterval(tick, 1000);
 }
 
 // Every render records which flag set it painted, so the check poll can tell
@@ -82,6 +110,23 @@ function render() {
   renderLibrary(state.sorted, state.folderCount > 1, state.vods.length);
   renderOrphans(state.orphans, state.folderCount > 1,
                 (o) => openVod(orphanToVod(o), { push: true }));
+  // Last, so its thumbnail registration survives renderLibrary's resetThumbs.
+  renderResume(resumeEntry(), (vod) => openVod(vod, { push: true }));
+}
+
+// The VOD the "Continue watching" shortcut points at: the most recently left
+// of those still in the library and still unfinished. Walking the list rather
+// than taking its head skips anything renamed, deleted, or sitting on a folder
+// that is not mounted right now. Resolved against state.vods, never
+// state.sorted, so the current sort and filters can't hide it.
+function resumeEntry() {
+  for (const id of resumeList()) {
+    const vod = findVod(id); // covers playable orphan mp4s too
+    if (!vod) continue;
+    const pos = parseFloat(lsGet("ts.pos." + vod.stem));
+    if (Number.isFinite(pos) && pos > 0) return { vod, pos };
+  }
+  return null;
 }
 
 // A playable orphan mp4 dressed as a vod: title from the filename, duration
@@ -166,11 +211,13 @@ function openVod(vod, { push = false, replace = false } = {}) {
   playerView.hidden = false;
   document.title = vod.title + " — TwitchSync";
 
-  // Orphan mp4s have no chat file: hide the chat column entirely (the chat
-  // may already be burned into the video) and skip the Chat instance.
-  playerView.classList.toggle("no-chat", !!vod.isOrphan);
+  // No chat file to play: an unpaired mp4, or one marked as having its chat
+  // burned into the picture. Hide the column entirely and skip the Chat
+  // instance — loading it would only 404 into the "Chat unavailable" box.
+  const noChat = !!(vod.isOrphan || vod.burnedChat);
+  playerView.classList.toggle("no-chat", noChat);
   state.player = new Player(vod, { onEnded: () => playNext(vod), onBack: goBack });
-  state.chat = vod.isOrphan ? null : new Chat(vod, state.player.video, {
+  state.chat = noChat ? null : new Chat(vod, state.player.video, {
     onHistogram: (buckets) => state.player && state.player.drawHistogram(buckets),
   });
   state.player.start();
@@ -276,6 +323,26 @@ setupLibrary({
     lsSet("ts.filter." + kind, JSON.stringify(values));
     resort();
     render();
+  },
+  onBurnedChange: async (id, burned) => {
+    // The server owns this mark (it decides which list the VOD lands in), so
+    // the UI re-reads the library rather than guessing the outcome locally.
+    try {
+      const res = await fetch("/api/burned", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ v: id, burned }),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+    } catch (err) {
+      console.error("burned-chat update failed:", err);
+      showNotice("Could not save that — is the server still running?");
+      return;
+    }
+    await refreshLibrary();
+    showNotice(burned
+      ? "Moved to the library — it will list without a chat file."
+      : "Moved back to unpaired files.");
   },
   onFilterClear: () => {
     lsSet("ts.filter.streamers", "[]");

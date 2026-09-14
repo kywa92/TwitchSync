@@ -34,6 +34,10 @@ CONFIG_PATH = os.path.join(APP_DIR, "folders.json")
 CHUNK = 1024 * 1024  # 1 MiB streaming chunk
 
 APP_VERSION = "1.1"  # bump by hand when features land
+# When this process started. Several instances run at once on different ports,
+# so the page shows the uptime of whichever one answered it — which is also how
+# you tell whether the instance you are looking at predates a change you made.
+START_TIME = time.time()
 
 
 def _build_mtime():
@@ -87,6 +91,11 @@ CHAT_SCAN_WINDOW = 128 * 1024  # probe window; ~19x the measured 6,885-byte max 
 CHAT_SCAN_WALK_LIMIT = 8  # forward-confirmation windows before giving up on the marker
 
 MUTE_SCAN_PATH = os.path.join(APP_DIR, "mute-scan.json")
+# VODs whose chat is burned into the picture: no sibling JSON exists or ever
+# will, so they are listed as ordinary VODs rather than as unpaired files.
+# Keyed by stem, the same identity resume positions use, so the mark survives
+# the file moving between folders.
+BURNED_PATH = os.path.join(APP_DIR, "burned-chat.json")
 # Twitch mutes copyrighted-audio stretches to digital silence, so a strict
 # noise floor separates them cleanly from merely-quiet audio (mic hiss sits
 # well above -70 dB).
@@ -268,6 +277,46 @@ def _find_tool(name):
 FFMPEG = _find_tool("ffmpeg")
 FFPROBE = _find_tool("ffprobe")
 
+_ff_lock = threading.Lock()
+_ff_seq = 0
+
+
+def fmt_bytes(n):
+    """Human-readable size, for log lines that want to hint at a job's cost."""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return "%.0f %s" % (n, unit) if unit == "B" else "%.1f %s" % (n, unit)
+        n /= 1024.0
+
+
+def ff_run(tool, task, name, cmd, extra="", **kw):
+    """Run an ffmpeg/ffprobe command, announcing it *before* it starts.
+
+    Only completions used to be logged, which made a busy machine impossible to
+    explain from the console: the one job actually running was the only one it
+    never mentioned. Each job gets a number, so a "start" line with no matching
+    end line is a job still in flight — which stays readable when several run
+    at once (thumbnails do) or when one takes minutes (a mute scan does)."""
+    global _ff_seq
+    with _ff_lock:
+        _ff_seq += 1
+        job = _ff_seq
+    label = "%s #%d %s: %s%s" % (os.path.basename(tool), job, task, name,
+                                (" (%s)" % extra) if extra else "")
+    t0 = time.time()
+    print("%s  start" % label, flush=True)
+    outcome = "failed"
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, **kw)
+        outcome = "done" if proc.returncode == 0 else "exit %d" % proc.returncode
+        return proc
+    except subprocess.TimeoutExpired:
+        outcome = "timed out"
+        raise
+    finally:
+        print("%s  %s in %.1fs" % (label, outcome, time.time() - t0), flush=True)
+
+
 _thumb_sem = threading.BoundedSemaphore(THUMB_GEN_CONCURRENCY)
 _thumb_inflight = {}  # dest path -> Event; concurrent requests share one run
 _thumb_inflight_lock = threading.Lock()
@@ -278,10 +327,11 @@ def probe_duration(mp4_path):
     if FFPROBE is None:
         return None
     try:
-        proc = subprocess.run(
+        proc = ff_run(
+            FFPROBE, "duration", os.path.basename(mp4_path),
             [FFPROBE, "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", mp4_path],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            capture_output=True, timeout=15)
         if proc.returncode != 0:
             return None
         return float(proc.stdout.decode("ascii", errors="replace").strip())
@@ -343,9 +393,9 @@ def generate_thumb(mp4_path, dest, duration_sec):
            "-q:v", "4", "-f", "mjpeg", "-y", tmp]
     try:
         os.makedirs(THUMB_DIR, exist_ok=True)
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=THUMB_TIMEOUT)
+        proc = ff_run(FFMPEG, "thumbnail", os.path.basename(mp4_path), cmd,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      timeout=THUMB_TIMEOUT)
         ok = proc.returncode == 0
         if ok:
             with open(tmp, "rb") as f:
@@ -405,6 +455,86 @@ def _log_worker():
 threading.Thread(target=_log_worker, daemon=True).start()
 
 
+def split_stem(stem):
+    """(streamer, title) from a TwitchDownloader stem — "[M-D-YY] name - title".
+    Without a chat JSON this filename is the only metadata there is. Returns
+    ("", stem) when the stem does not follow the convention, which is no worse
+    than what an unpaired file shows today."""
+    rest = STEM_DATE_RE.sub("", stem).strip()
+    if not rest:
+        return "", stem
+    streamer, sep, title = rest.partition(" - ")
+    if not sep or not streamer.strip():
+        return "", rest
+    return streamer.strip(), (title.strip() or rest)
+
+
+class BurnedChat:
+    """The set of stems marked as having their chat burned into the video.
+
+    Kept server-side rather than in localStorage because it is a fact about the
+    file, not a viewer preference: it decides which list the VOD appears in, and
+    it should hold for every browser that opens the library. A duration is
+    probed once when the mark is made and stored alongside, so the library can
+    show one without an ffprobe on every request."""
+
+    def __init__(self, path=BURNED_PATH):
+        self._path = path
+        self._lock = threading.Lock()
+        self._marks = self._load()
+
+    def _load(self):
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        marks = data.get("marks") if isinstance(data, dict) else None
+        if not isinstance(marks, dict):
+            return {}
+        return {k: v for k, v in marks.items()
+                if isinstance(k, str) and isinstance(v, dict)}
+
+    def _save(self):
+        tmp = self._path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "marks": self._marks}, f, indent=2)
+            os.replace(tmp, self._path)
+        except OSError:
+            pass
+
+    def has(self, stem):
+        with self._lock:
+            return stem in self._marks
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._marks)
+
+    def duration(self, stem):
+        with self._lock:
+            rec = self._marks.get(stem) or {}
+        d = rec.get("durationSec")
+        return d if isinstance(d, (int, float)) and d > 0 else None
+
+    def mark(self, stem, mp4_path=None):
+        """Probing here rather than during a scan keeps the cost to one ffprobe
+        at the moment the viewer asks for it, instead of on every library read."""
+        dur = probe_duration(mp4_path) if mp4_path else None
+        with self._lock:
+            self._marks[stem] = {"durationSec": dur}
+            self._save()
+
+    def unmark(self, stem):
+        with self._lock:
+            if stem not in self._marks:
+                return False
+            del self._marks[stem]
+            self._save()
+            return True
+
+
 class Library:
     """Scans one or more library folders and pairs each main MP4 with its chat JSON.
 
@@ -416,9 +546,10 @@ class Library:
     only ever used as a dictionary key, never as a filesystem path.
     """
 
-    def __init__(self, default_root, config_path=CONFIG_PATH):
+    def __init__(self, default_root, config_path=CONFIG_PATH, burned=None):
         self.default_root = os.path.realpath(default_root)
         self.config_path = config_path
+        self.burned = burned if burned is not None else BurnedChat()
         self._lock = threading.Lock()
         self._extra = self._load_config()
         self._vods = {}
@@ -599,6 +730,21 @@ class Library:
             return vod, None
         return None, self._orphans.get(vid)
 
+    def stem_for(self, vid):
+        """(stem, mp4 path) for a VOD or an orphan mp4 id, else (None, None).
+        The path goes through the same containment check as every other route,
+        so an id can never be used to reach outside a library folder."""
+        with self._lock:
+            vod, rec = self._lookup(vid)
+            if vod is not None:
+                stem, path = vod["stem"], vod["mp4"]
+            elif rec is not None and rec["kind"] == "mp4":
+                stem, path = rec["stem"], rec["path"]
+            else:
+                return None, None
+            roots = [r["path"] for r in self._root_records()]
+        return stem, self._checked_path(path, roots)
+
     def resolve(self, vid, kind):
         """Return the on-disk path for a VOD id's 'mp4' or 'json', or None.
         Orphan ids resolve their one existing half (so /media and /thumb work
@@ -608,6 +754,8 @@ class Library:
             vod, rec = self._lookup(vid)
             if vod is not None:
                 path = vod[kind]
+                if path is None:
+                    return None  # burned-chat VOD asked for its absent JSON
             elif rec is not None and rec["kind"] == kind:
                 path = rec["path"]
             else:
@@ -697,10 +845,34 @@ class Library:
                         # No sibling chat JSON. A date-stamped stem is a real
                         # VOD missing its other half — surface it instead of
                         # silently skipping; anything else stays ignored.
-                        if STEM_DATE_RE.match(stem):
+                        if not STEM_DATE_RE.match(stem):
+                            continue
+                        if not self.burned.has(stem):
                             rec = orphan_rec(name, stem, "mp4")
                             if rec is not None:
                                 orphans.append(rec)
+                            continue
+                        # Marked as having its chat burned in: no JSON is
+                        # missing, so it belongs in the library proper.
+                        mp4_path = os.path.join(dirpath, name)
+                        try:
+                            st = os.stat(mp4_path)
+                        except OSError:
+                            continue
+                        rel_stem = os.path.relpath(mp4_path, base)[:-4].replace(os.sep, "/")
+                        found.append({
+                            "id": root["id"] + ":" + rel_stem,
+                            "stem": stem,
+                            "mp4": mp4_path,
+                            "json": None,   # burned in — there is nothing to read
+                            "size": st.st_size,
+                            "mtime": st.st_mtime,
+                            "jsize": 0,
+                            "jmtime": 0,
+                            "rootId": root["id"],
+                            "rootLabel": root["label"],
+                            "folder": folder,
+                        })
                         continue
                     mp4_path = os.path.join(dirpath, name)
                     json_path = os.path.join(dirpath, jname)
@@ -737,6 +909,8 @@ class Library:
     def _meta(self, vod):
         """Chat-JSON head metadata (caller holds the lock), cached on the
         JSON's (size, mtime)."""
+        if vod.get("json") is None:
+            return {}  # chat burned into the picture: there is no JSON to read
         stamp = (vod["jsize"], vod["jmtime"])
         cached = self._meta_cache.get(vod["json"])
         if cached and cached[0] == stamp:
@@ -747,6 +921,25 @@ class Library:
 
     def _entry(self, vid):
         vod = self._vods[vid]
+        if vod.get("json") is None:
+            streamer, title = split_stem(vod["stem"])
+            return {
+                "id": vod["id"],
+                "stem": vod["stem"],
+                "title": title,
+                "streamer": streamer,
+                "game": "",
+                # Probed once when the mark was made; null falls back to the
+                # player reading it off the file, as unpaired VODs already do.
+                "durationSec": self.burned.duration(vod["stem"]),
+                "sizeBytes": vod["size"],
+                "mtime": vod["mtime"],
+                "chapters": [],
+                "rootId": vod["rootId"],
+                "rootLabel": vod["rootLabel"],
+                "folder": vod["folder"],
+                "burnedChat": True,
+            }
         meta = self._meta(vod)
         video = meta.get("video") or {}
         streamer = meta.get("streamer") or {}
@@ -838,7 +1031,8 @@ class ChatCheck:
         """Check every VOD. Returns (checked, flagged, unknown, cached)."""
         with library._lock:
             library._rescan()
-            vods = sorted(library._vods.values(), key=lambda v: v["mp4"])
+            vods = sorted((v for v in library._vods.values() if v.get("json")),
+                          key=lambda v: v["mp4"])
             # Pull the declared length from the existing head-meta cache while
             # we hold the lock; no extra NAS reads.
             lengths = {v["mp4"]: (library._meta(v).get("video") or {}).get("length")
@@ -969,8 +1163,9 @@ def detect_muted_segments(mp4_path, size_bytes, duration_hint=None):
            "-af", "silencedetect=noise=%s:d=%d" % (MUTE_NOISE, MUTE_MIN_SILENCE),
            "-f", "null", "-"]
     try:
-        proc = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, capture_output=True,
+        proc = ff_run(
+            FFMPEG, "mute scan", os.path.basename(mp4_path), cmd,
+            extra=fmt_bytes(size_bytes), capture_output=True,
             timeout=MUTE_TIMEOUT_FLOOR + size_bytes * MUTE_TIMEOUT_PER_BYTE)
     except (OSError, subprocess.SubprocessError):
         return [], False
@@ -1160,7 +1355,6 @@ class MuteScan:
             return  # already scanned (a bump got to it ahead of its crawl slot)
         if stamp != item["stamp"]:
             return  # changed since snapshot (mid-copy) — a later query re-queues
-        t0 = time.time()
         segments, ok = detect_muted_segments(path, st.st_size, item.get("hint"))
         try:
             st2 = os.stat(path)
@@ -1178,9 +1372,9 @@ class MuteScan:
             # Saved per file, not per pass: each scan is minutes of NAS reads
             # and a crash must not throw completed ones away.
             self._save()
-        print("mute scan: %s — %d muted stretch%s (%.1fs)"
+        print("mute scan: %s — %d muted stretch%s"
               % (os.path.basename(path), len(segments),
-                 "" if len(segments) == 1 else "es", time.time() - t0), flush=True)
+                 "" if len(segments) == 1 else "es"), flush=True)
 
     def _prune(self, library):
         """Drop cached results for files that no longer exist — but only under
@@ -1293,6 +1487,10 @@ class Handler(BaseHTTPRequestHandler):
                 "chatCheck": self.server.chatcheck.snapshot(),
                 "version": APP_VERSION,
                 "buildMtime": BUILD_MTIME,
+                "startedAt": START_TIME,
+                # Measured here rather than left to the client to subtract, so
+                # the counter is anchored on the server's own clock.
+                "uptimeSec": max(0.0, time.time() - START_TIME),
             })
         if path == "/api/folders":
             return self._send_json({
@@ -1323,6 +1521,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         if path == "/api/folders":
             return self._post_folders()
+        if path == "/api/burned":
+            return self._post_burned()
         if path == "/thumb":
             return self._post_thumb(urllib.parse.parse_qs(parts.query))
         return self._json_error(404, "not found")
@@ -1332,6 +1532,55 @@ class Handler(BaseHTTPRequestHandler):
         # the keep-alive connection and desyncs the next request — close instead.
         self.close_connection = True
         self._json_error(code, msg)
+
+    def _post_burned(self):
+        """Mark/unmark a VOD as having its chat burned into the picture.
+
+        Takes the VOD's id rather than a path — the id is resolved through the
+        library like every other route, so nothing the client sends is ever
+        treated as a filesystem path."""
+        body = self._read_json_body()
+        if body is None:
+            return  # _read_json_body already answered
+        vid = body.get("v")
+        burned = body.get("burned")
+        if not isinstance(vid, str) or not isinstance(burned, bool):
+            return self._json_error(400, "expected {v: <id>, burned: <bool>}")
+        lib = self.server.library
+        stem, mp4 = lib.stem_for(vid)
+        if stem is None:
+            return self._json_error(404, "unknown video")
+        if burned:
+            lib.burned.mark(stem, mp4)
+        elif not lib.burned.unmark(stem):
+            return self._json_error(404, "not marked")
+        return self._send_json({"ok": True, "stem": stem, "burned": burned})
+
+    def _read_json_body(self):
+        """Shared body reader: the JSON content-type requirement is what keeps a
+        cross-origin POST out (it would need a preflight this server never
+        answers). Returns None after answering on any failure."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._reject_body(415, "expected application/json")
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._reject_body(400, "bad content-length")
+            return None
+        if length <= 0 or length > MAX_BODY:
+            self._reject_body(400, "bad request body")
+            return None
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._json_error(400, "malformed JSON")
+            return None
+        if not isinstance(body, dict):
+            self._json_error(400, "malformed JSON")
+            return None
+        return body
 
     def _post_folders(self):
         # Requiring a JSON body means a cross-origin POST would need a CORS
@@ -1736,7 +1985,7 @@ def _image_dims(path):
 def sync_emotes(library):
     with library._lock:
         library._rescan()
-        jsons = sorted({v["json"] for v in library._vods.values()})
+        jsons = sorted({v["json"] for v in library._vods.values() if v.get("json")})
     ids = []
     for j in jsons:
         sid = (read_head_meta(j).get("streamer") or {}).get("id")
@@ -1873,7 +2122,8 @@ def sync_thumbs(library):
         return 1
     with library._lock:
         library._rescan()
-        vods = sorted(library._vods.values(), key=lambda v: v["mp4"])
+        vods = sorted((v for v in library._vods.values() if v.get("json")),
+                       key=lambda v: v["mp4"])
         durations = {}
         for v in vods:
             length = (library._meta(v).get("video") or {}).get("length")
@@ -2008,6 +2258,9 @@ def main():
                   % (".json" if o["kind"] == "mp4" else ".mp4", o["name"], where), flush=True)
         if len(orphs) > 10:
             print("    … and %d more" % (len(orphs) - 10), flush=True)
+    burned = len(httpd.library.burned.snapshot())
+    if burned:
+        print("  burned chat: %d VOD(s) listed without a chat file" % burned, flush=True)
     print("  thumbnails: %s" % ("server-side via ffmpeg" if FFMPEG
                                 else "in-browser capture (ffmpeg not found)"), flush=True)
     print("  chat check: %s" % ("running in the background" if FFPROBE

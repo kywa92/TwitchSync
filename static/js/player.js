@@ -1,7 +1,7 @@
 // Video player: playback, custom control bar, seek bar with buffered ranges +
 // chat-activity histogram, fullscreen, keyboard shortcuts, position memory.
 
-import { fmtTime, el, lsGet, lsSet, lsDel } from "./util.js";
+import { fmtTime, el, lsGet, lsSet, lsDel, markResume, dropResume } from "./util.js";
 
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const $ = (id) => document.getElementById(id);
@@ -227,6 +227,7 @@ export class Player {
       const d = this.dur;
       if (!Number.isFinite(d) || v.currentTime < Math.max(0, d - 10)) return;
       lsDel("ts.pos." + this.vod.stem);
+      dropResume(this.vod.id);
       this._onPlayState();
       // A looping video never fires `ended`; the guard is pure defense.
       if (!v.loop && this.onEnded) this.onEnded();
@@ -368,8 +369,14 @@ export class Player {
     const t = this.video.currentTime;
     const d = this.dur;
     if (!Number.isFinite(t) || t < 10) return;
-    if (Number.isFinite(d) && t > d - 60) { lsDel("ts.pos." + this.vod.stem); return; }
+    if (Number.isFinite(d) && t > d - 60) {
+      // Watched to the end: nothing left to continue.
+      lsDel("ts.pos." + this.vod.stem);
+      dropResume(this.vod.id);
+      return;
+    }
     lsSet("ts.pos." + this.vod.stem, String(Math.floor(t)));
+    markResume(this.vod.id);
   }
 
   _onVolumeChange() {

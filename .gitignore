@@ -16,6 +16,12 @@ __pycache__/
 /emote-cache/
 /thumb-cache/
 
-/docs
+# Session reports, notes and plans stay local. The contents are ignored
+# rather than the directory itself, so the user guide can be re-included
+# below — git cannot un-ignore a file inside an excluded directory.
+/ai-docs/*
+/ai-plans/*
+# ...except the user guide, which README.md links to as the project's docs.
+!/ai-docs/USER_GUIDE.html
 
 folders.json

@@ -23,7 +23,9 @@ export function setThumbsServerGen(v) {
 const pending = [];       // vods waiting for a generation slot
 const queued = new Set(); // vod ids pending or in flight
 const failed = new Set(); // vod ids that failed this session — don't retry
-const imgs = new Map();   // vod id -> the <img> currently in the DOM
+// vod id -> every <img> for it currently in the DOM. A VOD can appear twice:
+// its own row, and the "Continue watching" shortcut pinned above the list.
+const imgs = new Map();
 const aborts = new Set(); // abort fns for in-flight captures
 let active = 0;
 let paused = false;
@@ -38,14 +40,19 @@ export function resetThumbs() {
 }
 
 export function registerThumbImg(vod, img) {
-  imgs.set(vod.id, img);
+  let set = imgs.get(vod.id);
+  if (!set) imgs.set(vod.id, (set = new Set()));
+  set.add(img);
 }
+
+const liveImgs = (id) => [...(imgs.get(id) || [])].filter((i) => i.isConnected);
 
 // A row whose VOD has no extractable frame (typically still copying to the
 // NAS) shows a placeholder glyph instead of an empty box.
 function markNoThumb(id) {
-  const img = imgs.get(id);
-  if (img && img.parentElement) img.parentElement.classList.add("no-thumb");
+  for (const img of liveImgs(id)) {
+    if (img.parentElement) img.parentElement.classList.add("no-thumb");
+  }
 }
 
 export function queueThumb(vod) {
@@ -88,11 +95,18 @@ async function run(vod) {
         body: blob,
       }).catch(() => {});
     }
-    const img = imgs.get(vod.id);
-    if (img && img.isConnected) {
+    const targets = liveImgs(vod.id);
+    if (targets.length) {
       const url = URL.createObjectURL(blob);
-      img.addEventListener("load", () => URL.revokeObjectURL(url), { once: true });
-      img.src = url; // the row's own load listener flips it to .ready
+      // One blob URL feeds every copy, so it can only be revoked once they
+      // have all settled — revoking after the first would break the others.
+      let left = targets.length;
+      const settle = () => { if (--left === 0) URL.revokeObjectURL(url); };
+      for (const img of targets) {
+        img.addEventListener("load", settle, { once: true });
+        img.addEventListener("error", settle, { once: true });
+        img.src = url; // each row's own load listener flips it to .ready
+      }
     }
     outcome = "ok";
   } finally {

@@ -2,12 +2,15 @@
 
 import { el, fmtTime, fmtBytes, fmtDate, stemDatePrefix, sortVods,
          SORT_DEFAULT_DIR, currentSortBy, currentSortDir, readFilter,
-         lsGet, lsSet, lsDel, lsKeys } from "./util.js";
+         lsGet, lsSet, lsDel, lsKeys, dropResume } from "./util.js";
 import { resetThumbs, registerThumbImg, queueThumb } from "./thumbs.js";
 
 const $ = (id) => document.getElementById(id);
 
-let handlers = { onOpen: () => {}, onRefresh: () => {}, onSortChange: () => {}, onRerender: () => {} };
+let handlers = {
+  onOpen: () => {}, onRefresh: () => {}, onSortChange: () => {},
+  onRerender: () => {}, onBurnedChange: () => {},
+};
 let bound = false;
 
 // Chat/VOD check results from the server, refreshed by main.js while the
@@ -74,6 +77,7 @@ export function setupLibrary(h) {
     const keys = lsKeys("ts.pos.");
     for (const k of keys) lsDel(k);
     lsDel("ts.lastPlayed");
+    dropResume();
     handlers.onRerender();
     showNotice(keys.length
       ? "Cleared play history for " + keys.length + " video" + (keys.length === 1 ? "" : "s") + "."
@@ -270,6 +274,11 @@ export function renderLibrary(vods, multipleFolders, totalCount = vods.length) {
       ? prefix + " " + vod.title : vod.title;
     const title = el("div", "vod-title", displayTitle);
     if (isLast) title.append(el("span", "vod-chip", "Last played"));
+    if (vod.burnedChat) {
+      const chip = el("span", "vod-chip", "Burned chat");
+      chip.title = "Listed without a chat file — the chat is part of the video";
+      title.append(chip);
+    }
     // A <span>, never a button: the whole card is a <button> and nesting one
     // inside it is invalid HTML.
     const flag = (chatCheck.flagged || {})[vod.id];
@@ -319,12 +328,90 @@ export function renderLibrary(vods, multipleFolders, totalCount = vods.length) {
       reset.addEventListener("click", () => {
         lsDel("ts.pos." + vod.stem);
         if (lsGet("ts.lastPlayed") === vod.id) lsDel("ts.lastPlayed");
+        dropResume(vod.id);
         handlers.onRerender();
       });
       li.append(reset);
     }
+    if (vod.burnedChat) {
+      li.classList.add("has-kebab");
+      li.append(kebabMenu([{
+        label: "Not burned in — move back to unpaired",
+        run: () => handlers.onBurnedChange(vod.id, false),
+      }]));
+    }
     list.append(li);
   }
+}
+
+// A shortcut back into the VOD the viewer left partway through, pinned above
+// the list. Deliberately outside the list: sorting and filtering never move or
+// hide it, and it is a duplicate — the same VOD still appears in its usual
+// place below. Called after renderLibrary, and like renderOrphans it must NOT
+// call resetThumbs(), which renderLibrary already ran.
+export function renderResume(entry, onOpen) {
+  const box = $("resume-strip");
+  box.textContent = "";
+  box.hidden = !entry;
+  if (!entry) return;
+
+  const { vod, pos } = entry;
+  // Wrapper so the reset control centers on the card itself rather than on the
+  // strip's padding box (which carries the separating rule below).
+  const row = el("div", "resume-row");
+  const btn = el("button", "resume-btn");
+
+  const thumbBox = el("div", "resume-thumb-box");
+  const img = new Image();
+  img.className = "vod-thumb";
+  img.alt = "";
+  img.decoding = "async";
+  img.addEventListener("load", () => img.classList.add("ready"));
+  img.addEventListener("error", () => queueThumb(vod));
+  registerThumbImg(vod, img);
+  img.src = "/thumb?v=" + encodeURIComponent(vod.id) + "&s=" + vod.sizeBytes;
+  thumbBox.append(img);
+  btn.append(thumbBox);
+
+  const body = el("div", "resume-body");
+  body.append(el("div", "resume-label", "Continue watching"));
+  const prefix = stemDatePrefix(vod.stem);
+  const displayTitle = prefix && !vod.title.startsWith(prefix)
+    ? prefix + " " + vod.title : vod.title;
+  body.append(el("div", "resume-title", displayTitle));
+  btn.append(body);
+
+  // Where they left off, plus how much is left when the duration is known
+  // (an orphan mp4 has none until the player reads the file).
+  const at = el("div", "resume-at");
+  at.append(el("span", "resume-at-time", fmtTime(pos)));
+  if (vod.durationSec > 0) {
+    at.append(el("span", "resume-left", fmtTime(Math.max(0, vod.durationSec - pos)) + " left"));
+  }
+  btn.append(at);
+
+  if (vod.durationSec > 0) {
+    const bar = el("div", "vod-progress");
+    const fill = el("div", "vod-progress-fill");
+    fill.style.width = Math.min(100, (pos / vod.durationSec) * 100) + "%";
+    bar.append(fill);
+    btn.append(bar);
+  }
+
+  btn.addEventListener("click", () => onOpen(vod));
+  row.append(btn);
+
+  // Sibling, not a child: the card is itself a <button>.
+  const reset = el("button", "vod-reset", "\u21ba");
+  reset.title = "Forget where I left off";
+  reset.setAttribute("aria-label", "Forget where I left off in " + vod.title);
+  reset.addEventListener("click", () => {
+    lsDel("ts.pos." + vod.stem);
+    dropResume(vod.id);
+    handlers.onRerender();
+  });
+  row.append(reset);
+  box.append(row);
 }
 
 // Orphan halves (mp4 without json, json without mp4) at the bottom of the
@@ -332,6 +419,56 @@ export function renderLibrary(vods, multipleFolders, totalCount = vods.length) {
 // renderLibrary — deliberately does NOT touch resetThumbs(), which
 // renderLibrary already ran; a second reset would wipe the main list's
 // thumbnail registrations mid-flight.
+// One open menu at a time, closed by the next outside click or Escape. The
+// listeners are document-level and bound once, matching the filter popovers.
+let openKebab = null;
+
+function closeKebab() {
+  if (!openKebab) return;
+  openKebab.menu.remove();
+  openKebab.btn.classList.remove("open");
+  openKebab = null;
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("click", (e) => {
+    if (openKebab && !e.target.closest(".kebab-wrap")) closeKebab();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeKebab();
+  });
+}
+
+// A ⋮ button in the card's top-right corner. A sibling of the card, never a
+// child: the card is itself a <button> and nesting one inside it is invalid.
+function kebabMenu(items) {
+  const wrap = el("div", "kebab-wrap");
+  const btn = el("button", "kebab-btn", "\u22ee");
+  btn.title = "More";
+  btn.setAttribute("aria-label", "More options");
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const wasOpen = openKebab && openKebab.btn === btn;
+    closeKebab();
+    if (wasOpen) return;
+    const menu = el("div", "kebab-menu");
+    for (const item of items) {
+      const b = el("button", null, item.label);
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeKebab();
+        item.run();
+      });
+      menu.append(b);
+    }
+    wrap.append(menu);
+    btn.classList.add("open");
+    openKebab = { btn, menu };
+  });
+  wrap.append(btn);
+  return wrap;
+}
+
 export function renderOrphans(orphans, multipleFolders, onOpenOrphan) {
   $("orphan-section").hidden = orphans.length === 0;
   const list = $("orphan-list");
@@ -376,6 +513,15 @@ export function renderOrphans(orphans, multipleFolders, onOpenOrphan) {
     const li = el("li");
     li.dataset.vodId = o.id; // scroll target for scrollToVod on return
     li.append(card);
+    // Only an mp4 can be "chat is already in the picture" — a lone .json has
+    // no video to have burned anything into.
+    if (playable) {
+      li.classList.add("has-kebab");
+      li.append(kebabMenu([{
+        label: "Chat is burned into the video",
+        run: () => handlers.onBurnedChange(o.id, true),
+      }]));
+    }
     list.append(li);
   }
 }
