@@ -106,6 +106,22 @@ MUTE_MIN_SILENCE = 120  # seconds — only mark muted stretches longer than 2 mi
 MUTE_TIMEOUT_FLOOR = 900.0
 MUTE_TIMEOUT_PER_BYTE = 1.0 / (8 * 1024 * 1024)
 
+# How often the background chat check and mute scan look for VODs they have not
+# seen. Each used to seed once at startup, so anything downloaded while the
+# server was up - or a NAS that mounted after it started, as happens at boot -
+# went unchecked and unscanned until the next restart.
+BACKGROUND_RESCAN_SEC = 600
+# A file modified more recently than this is still arriving (the library is
+# downloaded into place). It is left alone until it settles rather than read
+# end to end while incomplete, which for a mute scan means tens of GB of SMB
+# reads thrown away on every pass until the download finishes.
+SETTLE_SEC = 600
+# A file version whose check or scan failed is not retried on every pass - a
+# genuinely broken file would otherwise be re-read every BACKGROUND_RESCAN_SEC
+# forever. It is retried at once if the file changes, and after this long
+# regardless, in case the failure was a NAS hiccup rather than the file.
+FAILED_RETRY_SEC = 6 * 3600
+
 STATIC_MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -279,6 +295,20 @@ FFPROBE = _find_tool("ffprobe")
 
 _ff_lock = threading.Lock()
 _ff_seq = 0
+_print_lock = threading.Lock()
+
+
+def log(line):
+    """A background status line on stdout, written whole. print() emits the text
+    and its newline as two writes, so two threads finishing together could
+    splice their lines into one - seen in practice with thumbnails, which run
+    two at a time."""
+    with _print_lock:
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 
 def fmt_bytes(n):
@@ -304,7 +334,7 @@ def ff_run(tool, task, name, cmd, extra="", **kw):
     label = "%s #%d %s: %s%s" % (os.path.basename(tool), job, task, name,
                                 (" (%s)" % extra) if extra else "")
     t0 = time.time()
-    print("%s  start" % label, flush=True)
+    log("%s  start" % label)
     outcome = "failed"
     try:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, **kw)
@@ -314,7 +344,7 @@ def ff_run(tool, task, name, cmd, extra="", **kw):
         outcome = "timed out"
         raise
     finally:
-        print("%s  %s in %.1fs" % (label, outcome, time.time() - t0), flush=True)
+        log("%s  %s in %.1fs" % (label, outcome, time.time() - t0))
 
 
 _thumb_sem = threading.BoundedSemaphore(THUMB_GEN_CONCURRENCY)
@@ -979,6 +1009,10 @@ class ChatCheck:
         # folder removed and re-added under a new root record keeps its results.
         self._cache = self._load()
         self._flagged = {}  # vod id -> record; what the client joins against
+        # mp4 path -> (stamp, when) for an "unknown" verdict. Still never
+        # persisted - a restart retries everything - but within a run an
+        # unchanged failure waits FAILED_RETRY_SEC before it is probed again.
+        self._unknown = {}
         self._checking = False
         self._done = 0
         self._total = 0
@@ -1039,9 +1073,22 @@ class ChatCheck:
                        for v in vods}
             online = [r["path"] for r in library._root_records() if r["online"]]
 
+        # Background passes skip pairs still being downloaded: a partial file
+        # gives an "unknown" at best and a passing false flag at worst. An
+        # explicit refresh (--check-chat) checks everything as it stands.
+        present = {v["mp4"] for v in vods}  # before settling: still-arriving files are not gone
+        now = time.time()
+        if not refresh:
+            vods = [v for v in vods if now - max(v["mtime"], v["jmtime"]) >= SETTLE_SEC
+                    or (self._cache.get(v["mp4"]) or {}).get("stamp") == self._stamp(v)]
         work, flagged, unknown, cached = [], {}, 0, 0
         for vod in vods:
             rec = None if refresh else self._cache.get(vod["mp4"])
+            seen = self._unknown.get(vod["mp4"])
+            if (not refresh and seen and seen[0] == self._stamp(vod)
+                    and now - seen[1] < FAILED_RETRY_SEC):
+                unknown += 1  # failed on this exact version recently; not yet
+                continue
             if rec and rec.get("stamp") == self._stamp(vod):
                 cached += 1
                 if rec.get("verdict") == "flag":
@@ -1104,9 +1151,11 @@ class ChatCheck:
                 # otherwise pin "unknown" forever with no way to retry.
                 unknown += 1
                 self._cache.pop(vod["mp4"], None)
+                self._unknown[vod["mp4"]] = (self._stamp(vod), time.time())
                 if log:
                     log("  unknown %s (%s)" % (vod["stem"], code))
                 continue
+            self._unknown.pop(vod["mp4"], None)
             rec = {"stamp": self._stamp(vod), "verdict": verdict, "code": code,
                    "message": message}
             rec.update(detail)
@@ -1120,9 +1169,8 @@ class ChatCheck:
 
         # Prune only under roots that are actually mounted: an unmounted NAS
         # scans to nothing, and an unguarded prune would discard every verdict.
-        live = {v["mp4"] for v in vods}
         for path in list(self._cache):
-            if path in live:
+            if path in present:
                 continue
             if any(path == r or path.startswith(r + os.sep) for r in online):
                 del self._cache[path]
@@ -1220,7 +1268,11 @@ class MuteScan:
         self._front = []      # bumped work items, served before the crawl
         self._crawl = []      # background sweep, newest VODs first
         self._inflight = None  # path being scanned right now
-        self._failed = set()  # failed this run; the crawl won't retry, a bump will
+        # path -> ([size, mtime] that failed, when). The crawl leaves that exact
+        # version alone for FAILED_RETRY_SEC - a genuinely unreadable file is
+        # not re-read every pass - but a changed file (typically a download that
+        # has since finished) is retried at once, and so is a player bump.
+        self._failed = {}
         self._live = set()    # every mp4 seen by the seed scan (prune guard)
         self._gate = threading.Event()  # opened once the chat check is done
 
@@ -1274,38 +1326,44 @@ class MuteScan:
                 segs = rec.get("segments")
                 return {"status": "ok", "segments": segs if isinstance(segs, list) else []}
             if path != self._inflight and not any(it["mp4"] == path for it in self._front):
-                self._failed.discard(path)  # user asked again — retry a failure once
+                self._failed.pop(path, None)  # user asked again — retry a failure once
                 self._front.append({"mp4": path, "stamp": stamp, "hint": None})
                 self._cond.notify()
             return {"status": "pending"}
 
     def run(self, library):
-        """Worker thread body. Bumps are served immediately at any time; the
-        bulk crawl seeds and runs only after _gate opens, then prunes once."""
-        seeded = pruned = False
+        """Worker thread body. Bumps are served immediately at any time. The
+        bulk crawl seeds once _gate opens and re-seeds every
+        BACKGROUND_RESCAN_SEC, so VODs that arrive while the server runs - or a
+        library folder that mounts after startup - are scanned without a
+        restart. Pruning still happens once, after the first crawl drains: the
+        directory walk swallows errors, so pruning on every cycle would let one
+        SMB hiccup discard hours of finished scans."""
+        next_seed = None  # None until the gate first opens
+        pruned = False
         while True:
-            item = None
+            item = action = None
             with self._cond:
-                while item is None:
+                while item is None and action is None:
                     if self._front:
                         item = self._front.pop(0)
-                    elif self._gate.is_set() and not seeded:
-                        break  # seed the crawl outside the lock
+                    elif self._gate.is_set() and (next_seed is None or time.time() >= next_seed):
+                        action = "seed"  # outside the lock
                     elif self._crawl:
                         item = self._crawl.pop(0)
-                    elif seeded and not pruned:
-                        break  # crawl drained — prune once, outside the lock
+                    elif next_seed is not None and not pruned:
+                        action = "prune"  # first crawl drained — once, outside the lock
                     else:
                         self._cond.wait(5.0)
                 if item is not None:
                     self._inflight = item["mp4"]
-            if item is None:
-                if not seeded:
-                    self._seed(library)
-                    seeded = True
-                else:
-                    self._prune(library)
-                    pruned = True
+            if action == "seed":
+                self._seed(library)
+                next_seed = time.time() + BACKGROUND_RESCAN_SEC
+                continue
+            if action == "prune":
+                self._prune(library)
+                pruned = True
                 continue
             try:
                 self._scan_one(item)
@@ -1321,8 +1379,9 @@ class MuteScan:
             # they close a trailing-silence segment without an extra probe.
             lengths = {v["mp4"]: (library._meta(v).get("video") or {}).get("length")
                        for v in vods}
-        items, live = [], set()
+        items, live, now = [], set(), time.time()
         with self._cond:
+            queued = {it["mp4"] for it in self._crawl}
             for v in vods:
                 path = v["mp4"]
                 live.add(path)
@@ -1332,20 +1391,32 @@ class MuteScan:
                     continue
                 if path == self._inflight or any(it["mp4"] == path for it in self._front):
                     continue
+                if now - v["mtime"] < SETTLE_SEC:
+                    continue  # still being written; the next seed will see it settled
+                if self._recently_failed(path, stamp, now):
+                    continue  # this exact version failed recently; a change retries it
                 length = lengths.get(path)
                 items.append({"mp4": path, "stamp": stamp,
                               "hint": length if isinstance(length, (int, float)) else None})
             self._crawl = items
             self._live = live
-        if items:
-            print("mute scan: %d VOD(s) to scan in the background" % len(items), flush=True)
+        # Re-seeds run every few minutes, so only say something when the crawl
+        # actually gained work - a new arrival, or a failure due for a retry.
+        added = [it for it in items if it["mp4"] not in queued]
+        if added:
+            log("mute scan: %d VOD(s) to scan in the background" % len(added))
+
+    def _recently_failed(self, path, stamp, now):
+        """Caller holds the lock."""
+        f = self._failed.get(path)
+        return bool(f) and f[0] == stamp and now - f[1] < FAILED_RETRY_SEC
 
     def _scan_one(self, item):
         path = item["mp4"]
         with self._cond:
             rec = self._cache.get(path)
-            if path in self._failed:
-                return  # crawl copy of a bump that already failed this run
+            if self._recently_failed(path, item["stamp"], time.time()):
+                return  # crawl copy of a bump that already failed on this version
         try:
             st = os.stat(path)
         except OSError:
@@ -1364,17 +1435,17 @@ class MuteScan:
         if not ok or changed:
             # Never persisted (ChatCheck's rule): a failure must stay retriable.
             with self._cond:
-                self._failed.add(path)
-            print("mute scan: failed  %s" % os.path.basename(path), flush=True)
+                self._failed[path] = (stamp, time.time())
+            log("mute scan: failed  %s" % os.path.basename(path))
             return
         with self._cond:
             self._cache[path] = {"stamp": stamp, "segments": segments}
             # Saved per file, not per pass: each scan is minutes of NAS reads
             # and a crash must not throw completed ones away.
             self._save()
-        print("mute scan: %s — %d muted stretch%s"
+        log("mute scan: %s — %d muted stretch%s"
               % (os.path.basename(path), len(segments),
-                 "" if len(segments) == 1 else "es"), flush=True)
+                 "" if len(segments) == 1 else "es"))
 
     def _prune(self, library):
         """Drop cached results for files that no longer exist — but only under
@@ -2187,25 +2258,37 @@ def check_chat(library):
 
 
 def _chat_check_worker(httpd):
-    start = time.time()
-    try:
-        checked, flagged, unknown, cached = httpd.chatcheck.run_pass(httpd.library)
-    except Exception as e:  # a background crash must never take the server down
-        print("chat check: failed (%s)" % e, flush=True)
-        return
-    finally:
-        # However the pass ends, release the mute-scan crawl. (Bumped VODs —
-        # the one the user is watching — never waited on this gate.)
-        httpd.mutescan.gate()
-    print("chat check: %d VODs, %d need checking, %d unknown (%d cached, %.1fs)"
-          % (checked, flagged, unknown, cached, time.time() - start), flush=True)
+    """One pass now, then another every BACKGROUND_RESCAN_SEC so VODs that
+    arrive while the server runs get checked too. Later passes are normally all
+    cache hits, so a pass is only reported when its summary changed."""
+    last = None
+    while True:
+        start = time.time()
+        try:
+            summary = httpd.chatcheck.run_pass(httpd.library)
+        except Exception as e:  # a background crash must never take the server down
+            log("chat check: failed (%s)" % e)
+            summary = None
+        finally:
+            # However the pass ends, release the mute-scan crawl. (Bumped VODs —
+            # the one the user is watching — never waited on this gate.)
+            httpd.mutescan.gate()
+        # Compare what the library looks like, not how much of it was cached:
+        # the cached count climbs on the pass after any change, which would
+        # report every change twice.
+        if summary is not None and summary[:3] != last:
+            checked, flagged, unknown, cached = summary
+            log("chat check: %d VODs, %d need checking, %d unknown (%d cached, %.1fs)"
+                % (checked, flagged, unknown, cached, time.time() - start))
+            last = summary[:3]
+        time.sleep(BACKGROUND_RESCAN_SEC)
 
 
 def _mute_scan_worker(httpd):
     try:
         httpd.mutescan.run(httpd.library)
     except Exception as e:  # a background crash must never take the server down
-        print("mute scan: worker crashed (%s)" % e, flush=True)
+        log("mute scan: worker crashed (%s)" % e)
 
 
 def main():
