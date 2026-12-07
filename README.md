@@ -19,7 +19,8 @@ python3 server.py
 Then open http://127.0.0.1:8710/ (it opens automatically unless `--no-open`).
 
 Options: `--dir PATH` to serve a different VOD folder (default: this folder),
-`--port N` (default 8710), `--no-open`.
+`--port N` (default 8710), `--no-open`, and `--no-emote-refresh` (see
+[Emotes](#emotes)).
 
 There are also three one-shot maintenance commands that do their work and exit:
 `--sync-emotes`, `--sync-thumbs`, and `--check-chat` (each described below).
@@ -126,8 +127,9 @@ visible backlog instantly rather than replaying up to that point.
   are easy to follow. Those colours are read out of the chat log itself;
   anyone who never typed during the stream falls back to Twitch's own default
   colour for that name. Text stays selectable for copying.
-- **Emotes** — first-party Twitch plus BTTV/7TV emotes embedded in the VOD's
-  own JSON, with anything missing filled in from `emote-cache/`. Animated
+- **Emotes** — first-party Twitch plus BTTV, FFZ and 7TV emotes embedded in
+  the VOD's own JSON, with anything missing filled in from the emote cache
+  (see [Emotes](#emotes)). Animated
   GIF/WebP emotes animate, and zero-width emotes stack over the emote before
   them as they do on Twitch.
 - **Auto-scroll** follows playback and pauses the moment you scroll up, showing
@@ -173,7 +175,24 @@ All of them persist across VODs and restarts, and apply immediately to messages
 already on screen.
 
 ## Emotes
-`python3 server.py --sync-emotes` downloads the 7TV + BTTV channel sets for every streamer found in your library plus both global sets into emote-cache/, then writes a manifest. Chat playback now fills in any emote missing from a VOD's embedded data. Playback stays fully offline; the network is only touched by that explicit command, which you can re-run anytime (it skips files it already has).
+
+A VOD's chat file carries its own emote pictures, but it can be missing some.
+The server fills the gaps from `emote-cache/`, which holds the 7TV, BTTV and
+FFZ channel emotes of every streamer in the library plus the three services'
+global emotes. A running server refreshes the cache in the background, 30
+seconds after it starts and then daily, so a newly added streamer or a newly
+added emote turns up on its own. A refresh downloads only what is new, and the
+cache only grows: an emote a channel drops stays, since older VODs' chat still
+uses it. Without a network a refresh changes nothing and retries within the
+hour. A VOD's own emotes always win; the cache only covers names it lacks.
+
+`python3 server.py --sync-emotes` runs one refresh now, prints what each source
+gave, and exits; `--no-emote-refresh` turns the background refresh off. To add
+an emote no service lists any more, save its image into `emote-cache/` named
+after it (`emoteName.png`) and run `--sync-emotes`; a downloaded emote of that
+name wins. Each install keeps its own cache beside its `server.py`, so the
+house server refreshes its own. Playback never touches the network; only the
+refresh does.
 
 ## Thumbnails
 Thumbnails are extracted server-side with ffmpeg (`brew install ffmpeg`) and cached in thumb-cache/, so a library only pays for them once. `python3 server.py --sync-thumbs` generates every missing one up front and prunes cache files whose VOD changed or vanished. Without ffmpeg the app falls back to capturing frames in the browser, which still works but is slower and makes macOS click its audio device once per thumbnail.
@@ -224,7 +243,8 @@ a `start` line with no matching end line is the job still running.
 MP4s keep their index at the end of the file), and `/chat?v=<id>` streams
 the chat JSON. `/api/videos` lists VODs and unpaired files, reading only the
 first 64 KB of each JSON for its metadata, while `/api/chat-check` and
-`/api/muted` report the two background passes. The frontend (`static/`) is
+`/api/muted` report the two background passes. A third, the daily emote
+refresh, is the server's only outbound traffic. The frontend (`static/`) is
 vanilla ES modules: the chat engine indexes message timestamps into a typed
 array, binary-searches it on every seek, and appends messages on `timeupdate`,
 keeping the DOM capped to the most recent ~200 messages. Preferences — sort,

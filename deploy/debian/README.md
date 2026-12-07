@@ -23,6 +23,10 @@ How it fits together:
 - **What TwitchSync writes** (`folders.json`, `thumb-cache/`, `emote-cache/`,
   `chat-check.json`, `mute-scan.json`, `burned-chat.json`) lands in the checkout, owned by
   dell, and is already in `.gitignore`.
+- **Emotes refresh themselves:** 30 seconds after TwitchSync starts and daily after that,
+  it fetches the 7TV, BTTV and FFZ emote lists for the library's streamers and adds what is
+  new to `emote-cache/`. That is the container's only outbound traffic. The `--sync-emotes`
+  line below does the same at once, with a report.
 - **Boot:** both containers are `restart: unless-stopped`, and Docker on this host starts
   after the NFS mounts. If the NAS was off at boot, restart `twitchsync` once it is back.
 

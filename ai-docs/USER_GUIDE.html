@@ -357,9 +357,14 @@
     <td>Don&rsquo;t auto-open the browser on startup. The URL is still printed so you can open it yourself.</td>
   </tr>
   <tr>
+    <td><code>--no-emote-refresh</code></td>
+    <td>off</td>
+    <td>Don&rsquo;t refresh the emote cache in the background. The cache is then used as it is, and the server never touches the network. See <a href="#emotes">Emotes</a>.</td>
+  </tr>
+  <tr>
     <td><code>--sync-emotes</code></td>
     <td>—</td>
-    <td>One-shot: download BTTV/7TV emote sets, then exit. See <a href="#maintenance">Maintenance commands</a>.</td>
+    <td>One-shot: refresh the emote cache from 7TV, BTTV and FFZ now, then exit. See <a href="#maintenance">Maintenance commands</a>.</td>
   </tr>
   <tr>
     <td><code>--sync-thumbs</code></td>
@@ -381,7 +386,7 @@
   <tr><th>Command</th><th>What it does</th></tr>
   <tr>
     <td><code>python3 server.py --sync-emotes</code></td>
-    <td>Downloads the 7TV and BTTV channel sets for every streamer in your library, plus both global sets, into <code>emote-cache/</code>. Chat playback then fills in any emote that is <em>missing</em> from a VOD&rsquo;s embedded images. <strong>This is the only command that touches the network</strong>, and re-running it skips what it already has. Playback itself stays entirely offline.</td>
+    <td>Refreshes <code>emote-cache/</code> now: the 7TV, BTTV and FFZ channel emotes of every streamer in your library, plus the three global sets. It prints what each source gave and downloads only what is new. A running server already does this by itself every day (see <a href="#emotes">Emotes</a>), so you need it only to see the report, or to pick up a new streamer or a hand-added emote straight away.</td>
   </tr>
   <tr>
     <td><code>python3 server.py --sync-thumbs</code></td>
@@ -729,6 +734,11 @@ python3 server.py --port 9000 --no-open</code></pre>
   <li><strong>The message</strong> — with Twitch, BTTV, FFZ, and 7TV emotes shown as images. Animated GIF/WebP emotes animate. &ldquo;Zero-width&rdquo; emotes (effects like rain or sparkles designed to sit <em>on top of</em> another emote) overlay their base emote exactly as on Twitch. <code>@mentions</code> are bolded and drawn in the colour of the person being mentioned, so you can pick out replies to yourself or to a friend at a glance. TwitchSync learns those colours from the chat log itself; someone who never typed during the stream (often the streamer) gets Twitch&rsquo;s own default colour for their name. Everything is real text — you can select and copy it.</li>
 </ul>
 
+<h3 id="emotes">Emotes</h3>
+<p>Each chat file carries the emote pictures that were current when it was downloaded, and those always come first. An emote it doesn&rsquo;t have &mdash; one the channel added later, or a chat saved without its images &mdash; is filled in from the server&rsquo;s emote cache, <code>emote-cache/</code>, which holds the 7TV, BTTV and FFZ emotes of every streamer in your library plus the three services&rsquo; global emotes. (Twitch&rsquo;s own emotes come only from the chat file.)</p>
+<p>The server keeps that cache current by itself: 30 seconds after it starts, and then once a day, it fetches the emote lists and downloads only what is new. A streamer you have just added, or an emote a channel has just added, therefore shows up within a day &mdash; or straight away after <code>python3 server.py --sync-emotes</code>; reopen the VOD to see it. Nothing is ever removed: an emote a channel drops stays in the cache, because older VODs&rsquo; chat still uses it. If the network is down, a refresh changes nothing and tries again within the hour. The Terminal shows a line or two per refresh.</p>
+<p>Each copy of TwitchSync keeps its own cache beside its own <code>server.py</code>, so the house server keeps and refreshes its own. Playing a VOD never touches the network; the refresh is the only thing that does, and <code>--no-emote-refresh</code> turns it off.</p>
+
 <h3>How the sync works (from the viewer&rsquo;s seat)</h3>
 <p>During playback, messages appear at the bottom at the exact moments they were originally sent — at 2× speed, chat flows at 2× too. When you seek anywhere, the column instantly rebuilds to that point in time, including the previous ~50 messages so you land with context rather than an empty pane. There is nothing to align and no drift to correct, ever: the chat log is indexed by timestamp and rendered directly against the video clock.</p>
 
@@ -851,7 +861,8 @@ python3 server.py --port 9000 --no-open</code></pre>
 <p>The JSON exists but couldn&rsquo;t be read or parsed. Usual causes: the file is the compressed <code>.json.gz</code> variant (decompress it, or re-download as plain JSON), the download was interrupted and the file is truncated, or it&rsquo;s some other chat format renamed to <code>.json</code>. Re-downloading the chat with TwitchDownloader fixes all of these.</p>
 
 <h3>Emotes show as text like <code>LUL</code> or <code>widepeepoHappy</code></h3>
-<p>The chat JSON was downloaded <em>without embedded images</em>, so there are no emote pictures inside it to draw. Fix it without re-downloading the whole chat: <code>TwitchDownloaderCLI chatupdate -i chat.json -o chat.json --embed-missing</code> — or re-download the chat with &ldquo;Embed Images&rdquo; checked. A handful of unknown emotes rendering as text in an otherwise image-rich chat is normal (an emote can vanish from the emote services between the stream and the download).</p>
+<p>If <em>most</em> emotes are text, the chat JSON was downloaded <em>without embedded images</em>, so there are no emote pictures inside it to draw. Fix it without re-downloading the whole chat: <code>TwitchDownloaderCLI chatupdate -i chat.json -o chat.json --embed-missing</code> — or re-download the chat with &ldquo;Embed Images&rdquo; checked. Until then the <a href="#emotes">emote cache</a> still draws the 7TV, BTTV and FFZ ones; Twitch&rsquo;s own emotes need the embedded images.</p>
+<p>If only a few are text, they are emotes that neither the chat file nor the emote cache has. For a streamer you added today, the next daily refresh fetches their channel&rsquo;s emotes; to fetch them now, run <code>python3 server.py --sync-emotes</code> and reopen the VOD. An emote no service lists any more can&rsquo;t be fetched, but you can add it by hand: save its picture into <code>emote-cache/</code> named exactly after the emote (for example <code>catJAM.webp</code>), run <code>--sync-emotes</code>, and reopen the VOD. A downloaded emote of the same name wins over a hand-added one.</p>
 
 <h3>The video doesn&rsquo;t auto-play; there&rsquo;s a big ▶ overlay</h3>
 <p>That&rsquo;s the browser&rsquo;s autoplay policy, typically after opening a bookmarked player URL directly (no click involved). Click the button once and everything proceeds; the policy never interferes when you enter a VOD by clicking it in the library.</p>
@@ -881,7 +892,7 @@ python3 server.py --port 9000 --no-open</code></pre>
 <p>Resume is per-browser and per-filename. It won&rsquo;t trigger if you stopped in the first 10 seconds or within the last minute (that clears the position on purpose), if you renamed the files since, if you&rsquo;re in a private window, or if you switched browsers. Clearing the site&rsquo;s data in browser settings also wipes saved positions, volume, and speed.</p>
 
 <h3>Can I check what the server is doing?</h3>
-<p>The Terminal running <code>server.py</code> logs library requests and any errors. Silence while you watch is normal — video streaming is intentionally not logged.</p>
+<p>The Terminal running <code>server.py</code> logs library requests, each emote refresh, and any errors. Silence while you watch is normal — video streaming is intentionally not logged.</p>
 
 <!-- ================================================================ -->
 <h2 id="faq">14. FAQ</h2>
@@ -935,6 +946,7 @@ python3 server.py --port 9000 --no-open</code></pre>
   <li><strong>Library metadata without the 90&nbsp;MB read:</strong> the streamer/title/game/length live in the first kilobyte of the chat JSON, so the listing parses just the head of each file (64&nbsp;KB) and caches the result until the file changes.</li>
   <li><strong>Safety:</strong> the <code>v=</code> parameter is a dictionary key into the scan results — never a filesystem path — with a resolved-path containment check besides; the media folder can&rsquo;t be escaped. Aborted connections (constant while scrubbing) are swallowed silently instead of spamming tracebacks.</li>
   <li><strong>Background passes.</strong> Two run on their own threads after startup so nothing blocks the UI: the chat/VOD check (fast — it only reads each file&rsquo;s header and asks ffprobe for a duration), then the muted-audio scan, which is deliberately gated behind it and processes one file at a time so a full-library sweep never competes with playback for a network share. Both cache to disk keyed on each file&rsquo;s size and modification time, so a re-download re-checks itself and nothing else is ever repeated. Neither ever writes to your VOD folders.</li>
+  <li><strong>The emote refresh</strong> is a third thread. 30 seconds after startup and then every 24 hours (hourly after a refresh with no network, or while no chat file names a streamer), it reads the streamer IDs from the chat files&rsquo; headers, asks 7TV, BTTV and FFZ for each channel&rsquo;s emotes and their global sets, and downloads only files it doesn&rsquo;t have. Where two sets use one name, the channel with the most VODs wins, and within a channel 7TV, then BTTV, then FFZ. Each manifest entry records which emote it came from, so a name that now points at a different emote is fetched again; anything no current set lists is kept. The manifest is replaced atomically, and the chat column reads it afresh each time a VOD opens. It is the server&rsquo;s only outbound traffic.</li>
 </ul>
 
 <h3>The frontend (<code>static/</code>)</h3>
@@ -942,7 +954,7 @@ python3 server.py --port 9000 --no-open</code></pre>
   <li>Vanilla ES modules, no framework, no build: <code>main.js</code> (routing/lifecycle), <code>library.js</code> (picker, sorting, filters, unpaired list), <code>player.js</code> (video, controls, seek bar, zoom/pan, fullscreen, shortcuts, resume, error recovery), <code>chat.js</code> (the chat engine and its settings), <code>thumbs.js</code> (the thumbnail queue), <code>util.js</code> (helpers).</li>
   <li><strong>Chat pipeline:</strong> download with streamed progress → parse → unpack embedded images into blob URLs (sniffing PNG/GIF/WebP per image) → index every message timestamp into a typed array. Seeks binary-search that index and rebuild the column with ~50 messages of backfill; playback advances a cursor and appends messages in batches on the video&rsquo;s <code>timeupdate</code> ticks. The DOM stays capped to the most recent ~200 messages (~500 while you read scrollback) so a 20,000-message stream stays smooth.</li>
   <li><strong>Commit-on-release scrubbing:</strong> assigning <code>currentTime</code> aborts in-flight range requests, opens new ones, and forces a keyframe hunt — dozens of those per drag would stutter, so the drag only previews and the seek fires once on release.</li>
-  <li>Emote handling mirrors Twitch semantics: first-party emotes are matched by ID from the message&rsquo;s fragments, third-party (BTTV/FFZ/7TV) by name against words in the text, and zero-width emotes stack on the previous emote via absolute positioning.</li>
+  <li>Emote handling mirrors Twitch semantics: first-party emotes are matched by ID from the message&rsquo;s fragments, third-party (BTTV/FFZ/7TV) by name against words in the text, and zero-width emotes stack on the previous emote via absolute positioning. A name the VOD doesn&rsquo;t embed is looked up in the emote cache&rsquo;s manifest last.</li>
 </ul>
 
 <!-- ================================================================ -->
@@ -957,7 +969,7 @@ python3 server.py --port 9000 --no-open</code></pre>
   <tr><td><code>icon.png</code></td><td>The project logo, shown in the library page header. Served at <code>/icon.png</code>.</td></tr>
   <tr><td><code>folders.json</code></td><td>Your added library folders, written by the app. Delete it to reset to just the project folder.</td></tr>
   <tr><td><code>thumb-cache/</code></td><td>Generated library thumbnails. Safe to delete — they regenerate on demand.</td></tr>
-  <tr><td><code>emote-cache/</code></td><td>BTTV/7TV emotes downloaded by <code>--sync-emotes</code>, plus a manifest. Safe to delete; chat then falls back to each VOD&rsquo;s embedded emotes only.</td></tr>
+  <tr><td><code>emote-cache/</code></td><td>7TV, BTTV and FFZ emotes for your library&rsquo;s streamers and the global sets, plus <code>manifest.json</code>. Kept current by the server&rsquo;s daily refresh and only ever added to; hand-added emote pictures can go here too. Safe to delete &mdash; the next refresh downloads it again &mdash; but emotes the services no longer list are then gone for good.</td></tr>
   <tr><td><code>chat-check.json</code></td><td>Cached verdicts from the chat/VOD pairing check. Safe to delete — everything is simply re-checked next start.</td></tr>
   <tr><td><code>burned-chat.json</code></td><td>Which VODs you marked as having their chat burned into the picture. Delete it and they all return to <em>Unpaired files</em>.</td></tr>
   <tr><td><code>mute-scan.json</code></td><td>Cached muted-audio stretches per VOD. Safe to delete, but the library then has to be re-scanned from scratch, which is the slow one.</td></tr>

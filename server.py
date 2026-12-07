@@ -24,7 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request  # only used by the explicit --sync-emotes CLI mode
+import urllib.request  # only the emote sync: --sync-emotes and the daily background refresh
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1881,13 +1881,20 @@ class Handler(BaseHTTPRequestHandler):
             self.log_message('"%s" %s', self.requestline, str(code))
 
 
-# ---- emote sync (explicit CLI mode) -----------------------------------------
-# `python3 server.py --sync-emotes` downloads each library streamer's BTTV/7TV
-# channel emotes plus both global sets into emote-cache/ and writes
-# manifest.json for the chat renderer, then exits. The serving path never
-# touches the network — playback stays fully offline.
+# ---- emote sync ---------------------------------------------------------------
+# Each library streamer's 7TV, BTTV and FFZ channel emotes, plus the three
+# global sets, downloaded into emote-cache/ with a manifest.json the chat
+# renderer reads to fill gaps in a VOD's own embedded emotes. A running server
+# refreshes it in the background at startup and then daily, so a new streamer
+# or a newly added emote turns up without anyone remembering a command;
+# `--sync-emotes` does one refresh now and exits. The cache only grows: an
+# emote that leaves a channel's set stays, because older VODs' chat still uses
+# it. Serving never touches the network - a chat load reads only the cache.
 
 EMOTE_HEADERS = {"User-Agent": "TwitchSync/" + APP_VERSION}
+EMOTE_REFRESH_SEC = 24 * 3600  # how often a running server refreshes the cache
+EMOTE_RETRY_SEC = 3600         # sooner after a refresh that had no network or no library
+EMOTE_FIRST_DELAY = 30         # after startup, so the startup log reads in order
 
 _ssl_ctx = None
 
@@ -1955,6 +1962,8 @@ def _seventv_records(emotes):
                 continue
             url = ("https:" + base if base.startswith("//") else base) + "/" + pick["name"]
             out.append((name, {
+                # Which emote this name means: a channel can give the name to another.
+                "src": "7tv:%s" % (e.get("id") or (e.get("data") or {}).get("id") or url),
                 "urls": [(url, ".webp")],
                 "w": int(pick.get("width") or 0),
                 "h": int(pick.get("height") or 0),
@@ -1978,6 +1987,7 @@ def _bttv_records(emotes):
                 continue
             itype = (e.get("imageType") or "png").lower()
             out.append((name, {
+                "src": "bttv:%s" % eid,
                 # BTTV transcodes to webp on the CDN; the native type is the fallback.
                 "urls": [
                     ("https://cdn.betterttv.net/emote/%s/2x.webp" % eid, ".webp"),
@@ -1991,6 +2001,75 @@ def _bttv_records(emotes):
         except (TypeError, ValueError):
             continue
     return out
+
+
+def _ffz_records(emotes):
+    """(name, record) pairs from FFZ emoticons (a channel's sets or the global
+    ones). Modifier emotes (ffzW, ffzX, ...) reshape the emote before them in
+    FFZ's own client; drawn on their own they would be nonsense, so they stay
+    text."""
+    out = []
+    for e in emotes or []:
+        try:
+            name = e.get("name") or ""
+            eid = e.get("id")
+            if not name or eid is None or e.get("modifier"):
+                continue
+            urls, anim = e.get("urls") or {}, e.get("animated") or {}
+            scale = 2 if (urls.get("2") or anim.get("2")) else 1
+            cands = []
+            if anim.get(str(scale)):
+                cands.append((anim[str(scale)], ".webp"))  # FFZ serves animation as WebP
+            if urls.get(str(scale)):
+                cands.append((urls[str(scale)], ".png"))   # and still images as PNG
+            if not cands:
+                continue
+            out.append((name, {
+                "src": "ffz:%s" % eid,
+                "urls": [("https:" + u if u.startswith("//") else u, ext) for u, ext in cands],
+                # The API's size is the 1x one.
+                "w": int(e.get("width") or 0) * scale,
+                "h": int(e.get("height") or 0) * scale,
+                "scale": scale,
+                "zw": False,
+            }))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+# One function per source. Each raises urllib.error.HTTPError 404 for a channel
+# that has never set that service up, which sync_emotes reports as "none".
+
+def _seventv_channel(sid):
+    d = _http_json("https://7tv.io/v3/users/twitch/%d" % sid) or {}
+    return _seventv_records((d.get("emote_set") or {}).get("emotes"))
+
+
+def _bttv_channel(sid):
+    d = _http_json("https://api.betterttv.net/3/cached/users/twitch/%d" % sid) or {}
+    return _bttv_records((d.get("channelEmotes") or []) + (d.get("sharedEmotes") or []))
+
+
+def _ffz_channel(sid):
+    d = _http_json("https://api.frankerfacez.com/v1/room/id/%d" % sid) or {}
+    return _ffz_records([e for s in (d.get("sets") or {}).values()
+                         for e in (s.get("emoticons") or [])])
+
+
+def _seventv_global():
+    return _seventv_records((_http_json("https://7tv.io/v3/emote-sets/global") or {}).get("emotes"))
+
+
+def _bttv_global():
+    return _bttv_records(_http_json("https://api.betterttv.net/3/cached/emotes/global"))
+
+
+def _ffz_global():
+    d = _http_json("https://api.frankerfacez.com/v1/set/global") or {}
+    sets = d.get("sets") or {}
+    return _ffz_records([e for k in (d.get("default_sets") or [])
+                         for e in ((sets.get(str(k)) or {}).get("emoticons") or [])])
 
 
 def _avif_dims(head):
@@ -2053,16 +2132,34 @@ def _image_dims(path):
     return None
 
 
-def sync_emotes(library):
+# Stems _emote_filename makes ("<name>-<8 hex>"): a download, never a hand-dropped file.
+_SYNCED_STEM_RE = re.compile(r".+-[0-9a-f]{8}")
+
+
+def sync_emotes(library, out=print, verbose=True):
+    """One emote refresh, merged into the existing cache. Returns (status,
+    streamers): status 0, or 1 when every source failed (nothing changes
+    then); streamers is how many channels the library's chat files name.
+    verbose is the CLI's per-source report; the background refresh logs only
+    failures and a summary."""
     with library._lock:
         library._rescan()
         jsons = sorted({v["json"] for v in library._vods.values() if v.get("json")})
-    ids = []
-    for j in jsons:
-        sid = (read_head_meta(j).get("streamer") or {}).get("id")
-        if isinstance(sid, int) and sid not in ids:
-            ids.append(sid)
-    print("streamers found in library: %s" % (", ".join(str(i) for i in ids) or "none"))
+    counts, names = {}, {}
+    for j in jsons:  # outside the lock: a cold read of every head takes seconds
+        s = read_head_meta(j).get("streamer") or {}
+        sid = s.get("id")
+        if isinstance(sid, int):
+            counts[sid] = counts.get(sid, 0) + 1
+            names.setdefault(sid, s.get("name") or str(sid))
+    # The channel with the most VODs first: when two channels give one name to
+    # different emotes, the cache keeps the one most of the library uses. (A
+    # VOD's own embedded emotes still come first in its chat.)
+    ids = sorted(counts, key=lambda sid: -counts[sid])
+    lead = "  " if verbose else "emotes: "
+    if verbose:
+        out("streamers found in library: %s"
+            % (", ".join("%s (%d VODs)" % (names[s], counts[s]) for s in ids) or "none"))
 
     failures = 0
 
@@ -2071,63 +2168,90 @@ def sync_emotes(library):
         try:
             recs = fn()
         except urllib.error.HTTPError as e:
-            if e.code == 404:  # streamer not on this service — normal, not an error
-                print("  %-24s none (404)" % label)
+            if e.code == 404:  # this channel never set that service up: normal
+                if verbose:
+                    out("  %-24s none" % label)
                 return []
-            print("  %-24s FAILED (%s)" % (label, e))
             failures += 1
+            out("%s%-24s FAILED (%s)" % (lead, label, e))
             return []
         except Exception as e:
-            print("  %-24s FAILED (%s)" % (label, e))
             failures += 1
+            out("%s%-24s FAILED (%s)" % (lead, label, e))
             return []
-        print("  %-24s %d emotes" % (label, len(recs)))
+        if verbose:
+            out("  %-24s %d emotes" % (label, len(recs)))
         return recs
 
-    # Precedence: channel over global, 7TV over BTTV — first name wins.
-    tiers = []
+    # Precedence, first name wins: channel by channel as above, and within a
+    # channel 7TV, BTTV, FFZ; then the global sets in the same order.
+    sources = []
     for sid in ids:
-        tiers.append(fetch("7TV channel %d" % sid, lambda sid=sid: _seventv_records(
-            ((_http_json("https://7tv.io/v3/users/twitch/%d" % sid) or {}).get("emote_set") or {}).get("emotes"))))
-    for sid in ids:
-        tiers.append(fetch("BTTV channel %d" % sid, lambda sid=sid: (lambda d: _bttv_records(
-            (d.get("channelEmotes") or []) + (d.get("sharedEmotes") or [])))(
-            _http_json("https://api.betterttv.net/3/cached/users/twitch/%d" % sid) or {})))
-    tiers.append(fetch("7TV global", lambda: _seventv_records(
-        (_http_json("https://7tv.io/v3/emote-sets/global") or {}).get("emotes"))))
-    tiers.append(fetch("BTTV global", lambda: _bttv_records(
-        _http_json("https://api.betterttv.net/3/cached/emotes/global"))))
-
+        sources += [("7TV " + names[sid], lambda sid=sid: _seventv_channel(sid)),
+                    ("BTTV " + names[sid], lambda sid=sid: _bttv_channel(sid)),
+                    ("FFZ " + names[sid], lambda sid=sid: _ffz_channel(sid))]
+    sources += [("7TV global", _seventv_global), ("BTTV global", _bttv_global),
+                ("FFZ global", _ffz_global)]
+    tiers = [fetch(label, fn) for label, fn in sources]
     if failures >= len(tiers):
-        print("error: every emote source failed — is the network up? Nothing was changed.")
-        return 1
+        out("%severy emote source failed - is the network up? Nothing was changed."
+            % ("error: " if verbose else "emotes: "))
+        return 1, len(ids)
 
     chosen = {}
     for recs in tiers:
         for name, rec in recs:
-            if name not in chosen:
-                chosen[name] = rec
+            chosen.setdefault(name, rec)
 
     os.makedirs(EMOTE_DIR, exist_ok=True)
+    mpath = os.path.join(EMOTE_DIR, "manifest.json")
+    try:
+        with open(mpath, encoding="utf-8") as f:
+            old = json.load(f).get("emotes")
+    except (OSError, ValueError, AttributeError):
+        old = None
+    old = old if isinstance(old, dict) else {}
+
+    def have(fname):
+        try:
+            return os.path.getsize(os.path.join(EMOTE_DIR, fname)) > 0
+        except OSError:
+            return False
+
     manifest = {}
     downloaded = cached = errors = 0
     for name in sorted(chosen):
         rec = chosen[name]
+        prev = old.get(name)
+        prev = prev if isinstance(prev, dict) else {}
+        # Hand-dropped entries are marked since this version; before, they were
+        # the files named exactly after their emote. Either way a download wins.
+        is_hand = bool(prev.get("hand")) or os.path.splitext(prev.get("file") or "")[0] == name
+        # The same emote as last time - or an entry from before sources were
+        # recorded, which is taken on trust - so its file is current.
+        if (prev.get("file") and not is_hand and prev.get("src") in (None, rec["src"])
+                and have(prev["file"])):
+            manifest[name] = dict(prev, src=rec["src"])
+            cached += 1
+            continue
+        # A channel that gave this name to a different emote: fetch it again
+        # over the old file. Browsers may show the old picture for up to a day
+        # (emote files are cached that long).
+        changed = bool(prev.get("src")) and prev["src"] != rec["src"]
         fname = None
         for url, ext in rec["urls"]:
             cand = _emote_filename(name, ext)
-            dest = os.path.join(EMOTE_DIR, cand)
-            try:
-                if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-                    cached += 1
-                    fname = cand
-                    break
-            except OSError:
-                pass
+            if not changed and have(cand):
+                cached += 1
+                fname = cand
+                break
             try:
                 data = _http_bytes(url)
             except Exception:
                 continue  # try the next candidate URL
+            if not data:
+                continue
+            dest = os.path.join(EMOTE_DIR, cand)
             tmp = "%s.%d.tmp" % (dest, os.getpid())
             try:
                 with open(tmp, "wb") as f:
@@ -2143,40 +2267,70 @@ def sync_emotes(library):
             fname = cand
             break
         if fname is None:
-            errors += 1
+            errors += 1  # an older copy of it, if there is one, is kept below
             continue
         w, h = rec.get("w") or 0, rec.get("h") or 0
         if not (w and h):
             dims = _image_dims(os.path.join(EMOTE_DIR, fname))
             w, h = dims if dims else (56, 56)
-        manifest[name] = {"file": fname, "w": w, "h": h,
-                          "scale": rec.get("scale") or 2, "zw": bool(rec.get("zw"))}
-        if (downloaded + cached) % 50 == 0:
-            print("  … %d downloaded, %d already cached" % (downloaded, cached))
+        manifest[name] = {"file": fname, "w": w, "h": h, "scale": rec.get("scale") or 2,
+                          "zw": bool(rec.get("zw")), "src": rec["src"]}
+        if verbose and downloaded and downloaded % 100 == 0:
+            out("  ... %d downloaded so far" % downloaded)
+
+    # What no current set has any more stays (older VODs' chat still uses it),
+    # and so does anything that failed to download this time.
+    kept = 0
+    for name, prev in old.items():
+        if name in manifest or not isinstance(prev, dict) or not prev.get("file"):
+            continue
+        if prev.get("hand") or os.path.splitext(prev["file"])[0] == name:
+            continue  # hand-dropped: re-read from the folder below
+        if have(prev["file"]):
+            manifest[name] = prev
+            kept += 1
 
     # Hand-dropped files (e.g. a manually saved emote): stem = emote name,
-    # downloads win on collision, scale guessed from pixel height.
+    # downloads win on collision, scale guessed from pixel height. A file named
+    # the way downloads are is one no emote points at any more, not a new name.
     claimed = {m["file"] for m in manifest.values()}
     hand = 0
     for entry in sorted(os.scandir(EMOTE_DIR), key=lambda e: e.name):
         stem, ext = os.path.splitext(entry.name)
         if (not entry.is_file() or entry.name in claimed or not stem
                 or stem in manifest or entry.name.startswith(".")
+                or _SYNCED_STEM_RE.fullmatch(stem)
                 or ext.lower() not in (".avif", ".webp", ".gif", ".png", ".jpg", ".jpeg")):
             continue
         w, h = _image_dims(entry.path) or (56, 56)
         manifest[stem] = {"file": entry.name, "w": w, "h": h,
-                          "scale": 2 if h >= 56 else 1, "zw": False}
+                          "scale": 2 if h >= 56 else 1, "zw": False, "hand": True}
         hand += 1
 
-    mpath = os.path.join(EMOTE_DIR, "manifest.json")
     tmp = "%s.%d.tmp" % (mpath, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"version": 1, "emotes": manifest}, f)
     os.replace(tmp, mpath)
-    print("synced %d emotes (%d downloaded, %d already cached, %d hand-added, %d failed) -> %s"
-          % (len(manifest), downloaded, cached, hand, errors, mpath))
-    return 0
+    out("%s%d emotes for %d streamer%s: %d new, %d unchanged, %d kept from earlier, "
+        "%d hand-added, %d failed%s"
+        % ("synced " if verbose else "emotes: ", len(manifest), len(ids),
+           "" if len(ids) == 1 else "s", downloaded, cached, kept, hand, errors,
+           " -> " + mpath if verbose else ""))
+    return 0, len(ids)
+
+
+def _emote_sync_worker(httpd):
+    time.sleep(EMOTE_FIRST_DELAY)
+    while True:
+        status, streamers = 1, 0
+        try:
+            log("emotes: refreshing from 7TV, BTTV and FFZ")
+            status, streamers = sync_emotes(httpd.library, out=log, verbose=False)
+        except Exception as e:  # a background crash must never take the server down
+            log("emotes: refresh failed (%s)" % e)
+        # No network, or no chat files to name a channel (the NAS not mounted
+        # yet): try again within the hour rather than tomorrow.
+        time.sleep(EMOTE_REFRESH_SEC if status == 0 and streamers else EMOTE_RETRY_SEC)
 
 
 # ---- thumbnail sync (explicit CLI mode) -------------------------------------
@@ -2298,7 +2452,11 @@ def main():
     ap.add_argument("--port", type=int, default=8710)
     ap.add_argument("--no-open", action="store_true", help="don't open the browser automatically")
     ap.add_argument("--sync-emotes", action="store_true",
-                    help="download BTTV/7TV emotes for the library's streamers into emote-cache/ and exit")
+                    help="refresh emote-cache/ from 7TV, BTTV and FFZ for the library's streamers "
+                         "now, and exit (a running server also does this daily)")
+    ap.add_argument("--no-emote-refresh", action="store_true",
+                    help="don't refresh emote-cache/ in the background; the server then never "
+                         "touches the network")
     ap.add_argument("--sync-thumbs", action="store_true",
                     help="generate any missing thumbnails into thumb-cache/ with ffmpeg and exit")
     ap.add_argument("--check-chat", action="store_true",
@@ -2310,7 +2468,7 @@ def main():
         sys.exit("error: not a directory: %s" % root)
 
     if args.sync_emotes:
-        sys.exit(sync_emotes(Library(root)))
+        sys.exit(sync_emotes(Library(root))[0])
     if args.sync_thumbs:
         sys.exit(sync_thumbs(Library(root)))
     if args.check_chat:
@@ -2350,6 +2508,9 @@ def main():
                                 else "disabled (ffprobe not found)"), flush=True)
     print("  mute scan: %s" % ("running in the background" if FFMPEG
                                else "disabled (ffmpeg not found)"), flush=True)
+    print("  emotes: %s" % ("off (--no-emote-refresh): emote-cache/ is used as it is"
+                            if args.no_emote_refresh else
+                            "refreshed from 7TV, BTTV and FFZ in the background, daily"), flush=True)
     print("  -> %s  (Ctrl-C to stop)" % url, flush=True)
     if not args.no_open:
         threading.Timer(0.3, webbrowser.open, args=(url,)).start()
@@ -2361,6 +2522,8 @@ def main():
         httpd.mutescan.gate()  # no chat check to wait for
     if FFMPEG is not None:
         threading.Thread(target=_mute_scan_worker, args=(httpd,), daemon=True).start()
+    if not args.no_emote_refresh:
+        threading.Thread(target=_emote_sync_worker, args=(httpd,), daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
