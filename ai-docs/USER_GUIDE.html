@@ -335,7 +335,7 @@
 <!-- ================================================================ -->
 <h2 id="server">4. Starting the server &amp; options</h2>
 
-<p>The server&rsquo;s job is to hand the browser three things: the app itself, the video (streamed in ranges, so seeking a 24&nbsp;GB file is instant and never downloads more than you watch), and the chat data. It listens <strong>only on your own machine</strong> (<code>127.0.0.1</code>) — nothing is ever reachable from your network or the internet.</p>
+<p>The server&rsquo;s job is to hand the browser three things: the app itself, the video (streamed in ranges, so seeking a 24&nbsp;GB file is instant and never downloads more than you watch), and the chat data. It listens <strong>only on your own machine</strong> (<code>127.0.0.1</code>) — nothing is ever reachable from your network or the internet. (The house server, <a href="#house-server">below</a>, puts a front door with a username and password in front of it for the rest of the house.) In the other direction, the only thing it ever fetches from the internet is emote pictures (see <a href="#emotes">Emotes</a>).</p>
 
 <h3>Command-line options</h3>
 
@@ -413,6 +413,17 @@ python3 server.py --port 9000 --no-open</code></pre>
 
 <div class="callout tip"><p class="label">Tip</p>
 <p>Bookmark <code>http://127.0.0.1:8710/</code>. As long as the server is running, that link is your VOD library.</p></div>
+
+<p>Everything the server writes &mdash; the folder list, the chat-check and muted-audio results, thumbnails and emotes &mdash; sits beside <code>server.py</code>.</p>
+
+<h3 id="house-server">On the house server</h3>
+
+<p>TwitchSync also runs on the Debian home server in Docker, so every phone, tablet, TV and computer in the house can use it at <strong><code>http://192.168.0.167:8710/</code></strong>. The browser asks for a username and password first &mdash; the house&rsquo;s login, the same one KyTube uses &mdash; and can save them. The library is the same NAS folder, read-only, and the server keeps its own results, thumbnails and emotes, so nothing on your computer needs to be running.</p>
+
+<p>The server runs its own copy of this project folder, so updating it means a <code>git pull</code> there and a restart of its container. The commands, and how it is put together, are in <code>deploy/debian/README.md</code>.</p>
+
+<div class="callout tip"><p class="label">Note</p>
+<p>Each browser remembers its own resume positions and chat settings, under the address it opened. So the house server starts without the ones you built up at <code>127.0.0.1</code>.</p></div>
 
 <!-- ================================================================ -->
 <h2 id="library">5. The library page</h2>
@@ -904,7 +915,7 @@ python3 server.py --port 9000 --no-open</code></pre>
 <p>Never. The server only reads. Watching, seeking, and resuming write nothing to the VOD folder — the only thing stored anywhere is a few bytes of preferences in your browser.</p>
 
 <h3>Can I watch from my phone or another computer?</h3>
-<p>Not out of the box — the server deliberately binds to <code>127.0.0.1</code>, so only the machine running it can connect. That&rsquo;s a safety default: your library is never silently exposed to the network.</p>
+<p>Not from the copy on your own computer — it deliberately binds to <code>127.0.0.1</code>, so only that machine can connect. That&rsquo;s a safety default: your library is never silently exposed to the network. For every other device in the house there is the <a href="#house-server">house server</a>, behind a username and password.</p>
 
 <h3>Does scrubbing around download the whole 24&nbsp;GB file?</h3>
 <p>No. The browser requests only the byte ranges it needs around wherever you&rsquo;re watching. You can hop across a six-hour VOD all evening and read only a fraction of the file.</p>

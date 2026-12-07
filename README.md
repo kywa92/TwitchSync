@@ -29,6 +29,15 @@ Requires Python 3 only. No dependencies. No build needed. ffmpeg is optional but
 worth having — thumbnails, chat-file checking, and muted-audio detection all use
 it, and each is simply skipped without it.
 
+## On the house server
+
+TwitchSync also runs in Docker on the Debian home server, for every device in
+the house at **http://192.168.0.167:8710/**, behind the house's username and
+password (KyTube's login). The server runs its own checkout of this repository
+against the NAS library, read-only, and keeps its own scan results, thumbnails
+and emotes in that checkout. Updating it is a `git pull` there and a restart:
+[deploy/debian/README.md](deploy/debian/README.md).
+
 ## Library folders
 
 The project folder is always scanned. To watch VODs stored elsewhere like a NAS
