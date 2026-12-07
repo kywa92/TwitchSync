@@ -651,11 +651,19 @@ python3 server.py --port 9000 --no-open</code></pre>
 
 <p>Twitch mutes parts of a VOD when its system detects copyrighted music, and nothing in the chat log records where those stretches are. TwitchSync works them out itself: in the background it reads each VOD&rsquo;s audio once with ffmpeg and notes every run of true digital silence longer than <strong>two minutes</strong> (short quiet moments and low-volume passages are deliberately ignored, so ordinary silence never gets flagged).</p>
 
-<p>Those stretches are drawn as <strong>light red bars on the seek bar</strong>, so you can see a dead patch coming before you reach it. While the playhead is actually inside one, a small notice appears just above the controls:</p>
+<p>Those stretches are drawn as <strong>light red bars on the seek bar</strong>, so you can see a dead patch coming, and <strong>playback skips them on its own</strong>. When the video plays into one, it jumps straight to the moment the audio comes back, and a notice appears at the bottom of the video:</p>
+
+<p style="text-align:center; margin: 14px 0;"><span style="display:inline-block; background:rgba(0,0,0,.85); border:1px solid #3f3f46; border-radius:999px; padding:7px 16px; font-size:13px;">Automatically skipped muted portion of video. <u><strong>Click here to go back</strong></u></span></p>
+
+<p>It stays up for ten seconds, and for as long as the pointer rests on it. <em>Click here to go back</em> returns you to the start of the stretch, and this time it plays through. The same goes for any stretch you put the playhead in yourself, by clicking inside a red bar or with the arrow keys or <kbd>J</kbd>/<kbd>L</kbd>: you chose to be there, so it is left alone. Both last until you close the VOD; open it again and every stretch is skipped once more. A VOD that <a href="#memory">resumes</a> inside a muted stretch skips it as soon as it starts playing, and so does one you un-pause inside a stretch.</p>
+
+<p>While a stretch you are watching plays, a small notice sits just above the controls:</p>
 
 <p style="text-align:center; margin: 14px 0;"><span style="display:inline-block; background:rgba(0,0,0,.85); border:1px solid #3f3f46; border-radius:999px; padding:6px 14px; font-size:12.5px;">source audio muted until <u>0:42:15</u></span></p>
 
-<p>The timestamp is a link — click it and the playhead jumps to the moment the audio comes back, so you can skip a ten-minute music block without hunting for its end.</p>
+<p>The timestamp is a link: click it to skip the rest of the stretch after all.</p>
+
+<p>One exception: a stretch that runs to the end of the VOD, or to within ten seconds of it, is not skipped. There is nothing after it to skip ahead to, and skipping would only end the video, which for a VOD muted almost from the start would mean ending it as soon as it opened (and, with <em>Autoplay next</em> on, jumping to the next one). It plays under the <em>muted until</em> notice instead; click the timestamp if you would rather finish the VOD.</p>
 
 <p>Scanning a VOD means reading the whole file once, which takes a while on a big file over a network share, so results are cached permanently in <code>mute-scan.json</code> and a file is never read twice. Whichever VOD you open jumps to the front of the queue, and the rest of the library is worked through one file at a time in the background. If a VOD you just opened hasn&rsquo;t been scanned yet, its bars simply appear once the scan finishes. Needs ffmpeg; without it the feature is absent.</p>
 
@@ -790,7 +798,7 @@ python3 server.py --port 9000 --no-open</code></pre>
   <tr><td><strong>Fill screen</strong></td><td>The crop-the-black-bars option from the zoom panel. The zoom slider and pan position are <em>not</em> remembered — they start fresh per video on purpose.</td></tr>
 </table>
 
-<p>Deliberately <em>not</em> remembered: <strong>loop</strong> (resets each time a video opens) and the <strong>zoom/pan framing</strong> (specific to what you were looking at).</p>
+<p>Deliberately <em>not</em> remembered: <strong>loop</strong> (resets each time a video opens), the <strong>zoom/pan framing</strong> (specific to what you were looking at), and which <a href="#muted">muted stretches</a> you chose to watch rather than skip (every stretch is skipped again the next time the VOD opens).</p>
 
 <div class="callout tip"><p class="label">Note</p>
 <p>Positions are keyed by the VOD&rsquo;s filename. If you rename a VOD pair, its saved position resets. Different browsers (or private windows) each have their own memory.</p></div>
@@ -808,7 +816,7 @@ python3 server.py --port 9000 --no-open</code></pre>
   <li><strong>Kill the black bars for good.</strong> Turn on <em>Fill screen</em> in the zoom panel once and every VOD crops to fill the player from then on. Pair it with a narrower chat column if you want the video as large as possible.</li>
   <li><strong>Build a themed session.</strong> Filter to one game (or a couple), sort by date, and tick <em>Autoplay next</em> — the filtered, sorted list becomes the playlist and plays through on its own.</li>
   <li><strong>Skim a busy chat.</strong> In a narrow column, <em>Shorten names</em> roughly doubles the room for the messages themselves &mdash; try four or five characters, which usually still tells the regulars apart; hover a name when you need the rest of it.</li>
-  <li><strong>Jump the music blocks.</strong> Red bars on the seek bar are muted stretches — when you land in one, click the timestamp in the notice to skip straight to where the audio returns.</li>
+  <li><strong>Watch a music block anyway.</strong> Red bars on the seek bar are muted stretches, and they skip themselves. The picture carries on even when the sound doesn&rsquo;t, so to see one, click inside its red bar, or hit <em>Click here to go back</em> just after a skip, and it plays through.</li>
   <li><strong>Reclaim disk space.</strong> Once you&rsquo;re happy with TwitchSync, the old <code>…&nbsp;-&nbsp;CHAT.mp4</code> renders are dead weight — several GB each that the app never touches.</li>
   <li><strong>Keep names in sync when renaming.</strong> If you tidy up filenames, rename the <code>.mp4</code> and <code>.json</code> identically or the pair won&rsquo;t be matched.</li>
 </ul>
@@ -854,8 +862,11 @@ python3 server.py --port 9000 --no-open</code></pre>
 <h3>&ldquo;The video could not be decoded&rdquo; / playback stopped by itself</h3>
 <p>A single corrupt or damaged spot in a huge download can stop a browser dead. The player now handles this on its own: it reloads the video, resumes where it stopped, and if the same spot keeps failing it nudges progressively further past it (1&nbsp;s, 2&nbsp;s, 5&nbsp;s…), showing a brief <em>&ldquo;Recovered playback&rdquo;</em> toast each time. The same recovery covers a dropped connection — stopping and restarting the server mid-watch reconnects by itself. You only see the error box if several attempts in the same spot all fail, which usually means that part of the file is genuinely damaged: seek past it manually, and consider re-downloading the VOD.</p>
 
-<h3>The red bars / muted-audio notice never appear</h3>
-<p>The muted-audio scan needs ffmpeg (<code>brew install ffmpeg</code>) — without it the feature is silently absent. With it, remember the first pass has to read each VOD&rsquo;s audio all the way through, which takes a while for a big file on a network share; a VOD you just opened is pushed to the front of the queue, and its bars appear as soon as its scan finishes. If a VOD genuinely has no muted stretches longer than two minutes, there is nothing to draw.</p>
+<h3>The red bars never appear / muted stretches aren&rsquo;t skipped</h3>
+<p>The muted-audio scan needs ffmpeg (<code>brew install ffmpeg</code>) — without it the feature is silently absent. With it, remember the first pass has to read each VOD&rsquo;s audio all the way through, which takes a while for a big file on a network share; a VOD you just opened is pushed to the front of the queue, and its bars appear, and its stretches start being skipped, as soon as its scan finishes. If a VOD genuinely has no muted stretches longer than two minutes, there is nothing to draw or skip. A stretch you went back to or seeked into is deliberately left alone until you close the VOD, and so is one that runs to the end of the VOD.</p>
+
+<h3>The video jumped ahead on its own</h3>
+<p>Almost always a <a href="#muted">muted stretch</a> being skipped: the notice at the bottom of the video says so, and <em>Click here to go back</em> returns you to where the stretch began. If the toast at the top read <em>&ldquo;Recovered playback — skipped 5s&rdquo;</em> instead, the player stepped past a damaged spot in the file (see <em>&ldquo;The video could not be decoded&rdquo;</em> above).</p>
 
 <h3>Playback stutters at 1.75×–2×</h3>
 <p>Decoding 1080p60 video faster than real time is CPU-intensive in some browsers. Drop the speed a notch, or close other heavy tabs. (Playback at Normal speed is far lighter than the old two-videos-at-once approach, so if Normal stutters, something else is loading the machine.)</p>

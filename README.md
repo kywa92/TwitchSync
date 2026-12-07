@@ -102,8 +102,8 @@ row puts it back.
   standing option that crops the black bars away by scaling the picture to
   cover the player; it is recalculated for each video's aspect ratio and
   whenever the window, fullscreen, or chat width changes.
-- **Muted stretches** of the VOD are marked in red on the timeline — see
-  [Muted audio](#muted-audio) below.
+- **Muted stretches** of the VOD are marked in red on the timeline and skipped
+  automatically — see [Muted audio](#muted-audio) below.
 - A decode or network hiccup no longer ends playback. The player reloads and
   resumes where it stopped, skipping progressively further ahead (1 s, 2 s,
   5 s…) if the same spot keeps failing, and only falls back to an error message
@@ -187,9 +187,18 @@ Twitch mutes stretches of a VOD when it detects copyrighted audio, and nothing
 in the chat JSON records where they are — so TwitchSync finds them itself. A
 background pass reads each VOD's audio once with ffmpeg and notes every stretch
 of digital silence longer than two minutes. Those appear as light red bars on
-the timeline, and while the playhead is inside one a small notice above the
-controls reads *source audio muted until 0:42:15* — click the timestamp to skip
-straight to where the audio returns. Results are cached permanently in
+the timeline, and playback skips them: when the video plays into one it jumps
+straight to where the audio returns, and a notice at the bottom of the video
+reads *Automatically skipped muted portion of video. Click here to go back*
+for ten seconds (longer while the pointer rests on it). Going back returns to
+the start of the stretch and lets it play through, and so does putting the
+playhead inside one yourself from the timeline or the keyboard; either way it
+stays unskipped until the VOD is closed. While a stretch plays through, a small
+notice above the controls reads
+*source audio muted until 0:42:15*; click the timestamp to skip the rest. The
+one exception is a stretch that runs to the end of the VOD (or to within ten
+seconds of it): with nothing after it to skip to, skipping would only end the
+video, so it plays under that notice instead. Results are cached permanently in
 mute-scan.json keyed to each file, so a VOD is only ever read once; whichever
 VOD you open jumps to the front of the queue while the rest of the library is
 crawled one file at a time in the background. Needs ffmpeg — without it the

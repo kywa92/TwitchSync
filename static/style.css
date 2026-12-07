@@ -674,6 +674,24 @@ img.emote-zw {
    pointer-events:auto would resurrect an invisible click target. */
 #player-view.hide-controls #mute-notice a { pointer-events: none; }
 
+/* "Automatically skipped muted portion of video. Click here to go back" —
+   at the foot of the video for a few seconds after an auto-skip. A child of
+   the stage rather than the controls, so fullscreen's idle fade cannot hide
+   it before it is read; z-index above an overlaid chat column (2). Wraps
+   instead of clipping on a narrow (phone) stage. Not clickable while fading,
+   so an invisible link never takes a click meant for the video. */
+#skip-notice {
+  position: absolute; bottom: 10px; left: 50%;
+  transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 24px); text-align: center;
+  background: rgba(0, 0, 0, 0.85); border: 1px solid var(--border);
+  border-radius: 999px; padding: 7px 16px;
+  font-size: 13px; color: var(--text);
+  opacity: 0; transition: opacity 0.25s; pointer-events: none; z-index: 3;
+}
+#skip-notice.show { opacity: 1; pointer-events: auto; }
+#skip-notice a { color: var(--text); text-decoration: underline; font-weight: 600; cursor: pointer; }
+
 /* ---------- confirmation modal ---------- */
 
 #confirm-overlay {

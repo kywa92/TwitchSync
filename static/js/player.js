@@ -20,6 +20,13 @@ const ZOOM_MAX = 4;        // 400%
 const ZOOM_STEP = 1.15;    // per wheel notch
 const PAN_SLOP = 4;        // px of drag that still counts as a click, not a pan
 
+const SKIP_NOTICE_MS = 10000;  // how long "skipped muted portion… go back" stays up
+const SKIP_LINGER_MS = 3000;   // and how long once the pointer leaves it
+// A muted stretch ending this close to the end of the video is not skipped:
+// there is nothing after it to skip ahead to, and skipping would only end the
+// video - straight after opening, for a VOD that is muted almost throughout.
+const SKIP_TAIL_SEC = 10;
+
 // SVGElement has no `hidden` IDL property, so toggle the attribute (which the
 // CSS [hidden] rule matches) for the inline SVG icons.
 const show = (node, visible) => {
@@ -63,6 +70,8 @@ export class Player {
     this.muteLayer = $("seek-muted-layer");
     this.muteNotice = $("mute-notice");
     this.muteLink = $("mute-skip");
+    this.skipNotice = $("skip-notice");
+    this.skipBack = $("skip-back");
     this.btnZoom = $("btn-zoom");
     this.zoomMenu = $("zoom-menu");
     this.zoomRange = $("zoom-range");
@@ -99,6 +108,13 @@ export class Player {
     this._muteIdx = -1;
     this._muteSkipTo = 0;
     this._mutePollTimer = null;
+    // Auto-skip. Playing into a muted stretch jumps past it; a stretch the
+    // viewer put the playhead in themselves (a seek, "go back") is theirs to
+    // watch and plays through for the rest of this open.
+    this._muteKeep = new Set(); // starts of the stretches being watched
+    this._muteChoice = null;    // last seek target, for stretches that arrive after it
+    this._skipBackTo = null;    // start of the stretch the notice can go back to
+    this._skipTimer = null;
     // error-recovery state
     this._lastTime = 0;      // last real currentTime — the element reports 0 after a failed reload
     // Whether the USER wants playback running. Updated only at user-intent
@@ -162,6 +178,7 @@ export class Player {
     // the next Player has attached.
     clearTimeout(this._recoverTimer);
     clearTimeout(this._mutePollTimer);
+    clearTimeout(this._skipTimer);
     for (const [t, type, fn, opts] of this._listeners) t.removeEventListener(type, fn, opts);
     this._listeners = [];
     const v = this.video;
@@ -180,6 +197,8 @@ export class Player {
     this._muteSegs = null;
     this._muteIdx = -1;
     this.muteNotice.hidden = true;
+    this.skipNotice.hidden = true;
+    this.skipNotice.classList.remove("show");
     const ctx = this.histCanvas.getContext("2d");
     ctx && ctx.clearRect(0, 0, this.histCanvas.width, this.histCanvas.height);
     this.bigPlay.hidden = true;
@@ -266,6 +285,15 @@ export class Player {
     this._on(this.muteLink, "click", (e) => {
       e.preventDefault();
       this._seekTo(this._muteSkipTo); // jump to where the audio comes back
+    });
+    this._on(this.skipBack, "click", (e) => {
+      e.preventDefault();
+      this._goBackToMuted();
+    });
+    // Reaching for the link holds the notice open; leaving it starts a short fade.
+    this._on(this.skipNotice, "pointerenter", () => clearTimeout(this._skipTimer));
+    this._on(this.skipNotice, "pointerleave", () => {
+      if (this.skipNotice.classList.contains("show")) this._armSkipNotice(SKIP_LINGER_MS);
     });
     this._on(this.btnMute, "click", () => this.toggleMute());
     this._on(this.volumeSlider, "input", () => {
@@ -422,11 +450,22 @@ export class Player {
 
   // ---- seek bar ----------------------------------------------------------
 
-  _seekTo(t) {
+  // Returns where the playhead was sent, or null if it could not move yet.
+  // auto: the player's own jump past a muted stretch. Every other seek is the
+  // viewer's, and one that lands inside a muted stretch means they want to
+  // watch it, so it is not skipped.
+  _seekTo(t, auto = false) {
     const d = this.dur;
-    if (!Number.isFinite(d) || this.video.readyState === 0) return;
-    this.video.currentTime = Math.min(Math.max(0, t), Math.max(0, d - 0.1));
+    if (!Number.isFinite(d) || this.video.readyState === 0) return null;
+    const to = Math.min(Math.max(0, t), Math.max(0, d - 0.1));
+    if (!auto) {
+      this._muteChoice = to;
+      this._keepMutedAt(to);
+      this._hideSkipNotice(); // going somewhere else answers "go back?"
+    }
+    this.video.currentTime = to;
     this._updateSeekUI();
+    return to;
   }
 
   _updateSeekUI() {
@@ -610,9 +649,10 @@ export class Player {
 
   // ---- muted-audio segments ----------------------------------------------
   // Twitch mutes copyrighted stretches; the server detects them with ffmpeg
-  // and caches per file (/api/muted). Marked light red on the seek track, and
-  // while the playhead is inside one a notice above the controls links to
-  // where the audio returns.
+  // and caches per file (/api/muted). Marked light red on the seek track.
+  // Playing into one skips straight past it, with a notice at the foot of
+  // the video that can go back to its start. Inside one the viewer chose to
+  // watch, a notice above the controls links to where the audio returns.
 
   async _loadMuted() {
     let data = null;
@@ -622,9 +662,20 @@ export class Player {
     } catch { /* server unreachable — same as unavailable */ }
     if (this._destroyed || !data) return;
     if (data.status === "ok" && Array.isArray(data.segments)) {
-      this._muteSegs = data.segments
+      const segs = data.segments
         .filter((s) => Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1]) && s[1] > s[0])
+        .map((s) => [s[0], s[1]])
         .sort((a, b) => a[0] - b[0]);
+      // Stretches under a second apart are one block to a viewer, and a skip
+      // past the first must not land inside the second.
+      this._muteSegs = [];
+      for (const s of segs) {
+        const last = this._muteSegs[this._muteSegs.length - 1];
+        if (last && s[0] - last[1] < 1) last[1] = Math.max(last[1], s[1]);
+        else this._muteSegs.push(s);
+      }
+      // A seek made before the stretches were known still counts as a choice.
+      if (this._muteChoice != null) this._keepMutedAt(this._muteChoice);
       this._renderMuted();
       this._checkMuted();
     } else if (data.status === "pending") {
@@ -657,12 +708,27 @@ export class Player {
     }
   }
 
+  _muteSegAt(t) {
+    const segs = this._muteSegs;
+    if (!segs) return -1;
+    for (let i = 0; i < segs.length; i++) {
+      if (t >= segs[i][0] && t < segs[i][1]) return i;
+    }
+    return -1;
+  }
+
+  _keepMutedAt(t) {
+    const i = this._muteSegAt(t);
+    if (i >= 0) this._muteKeep.add(this._muteSegs[i][0]);
+  }
+
+  // Runs on every timeupdate and seek.
   _checkMuted() {
     if (this._destroyed || !this._muteSegs || !this._muteSegs.length) return;
-    const t = this.video.currentTime;
-    let idx = -1;
-    for (let i = 0; i < this._muteSegs.length; i++) {
-      if (t >= this._muteSegs[i][0] && t < this._muteSegs[i][1]) { idx = i; break; }
+    const idx = this._muteSegAt(this.video.currentTime);
+    if (idx >= 0 && this._canAutoSkip(idx)) {
+      this._autoSkip(idx);
+      return;
     }
     if (idx === this._muteIdx) return;
     this._muteIdx = idx;
@@ -674,6 +740,70 @@ export class Player {
     this._muteSkipTo = end + 0.5;
     this.muteLink.textContent = fmtTime(end, true);
     this.muteNotice.hidden = false;
+    this._hideSkipNotice(); // the two notices share the strip above the controls
+  }
+
+  // Only while really playing: paused inside a stretch shows the "muted
+  // until" notice, and pressing play skips. Never mid-seek or mid-drag, never
+  // before a resume or a recovery reload has put the playhead in place, never
+  // past a stretch the viewer is watching, and never one that runs to the end.
+  _canAutoSkip(idx) {
+    const v = this.video;
+    const [start, end] = this._muteSegs[idx];
+    return !v.paused && !v.seeking && !this._scrubbing && v.readyState > 0
+      && this._resumeTo == null && this._recoverTo == null
+      && end < this.dur - SKIP_TAIL_SEC
+      && !this._muteKeep.has(start);
+  }
+
+  _autoSkip(idx) {
+    const [start, end] = this._muteSegs[idx];
+    // Lands clear of every stretch: the next one starts at least a second
+    // after this one ends (they are merged otherwise), and this one ends well
+    // before the end of the video.
+    if (this._seekTo(end + 0.5, true) == null) return;
+    this._muteIdx = -1;
+    this.muteNotice.hidden = true;
+    this._skipBackTo = start;
+    this._showSkipNotice();
+  }
+
+  _goBackToMuted() {
+    const start = this._skipBackTo;
+    if (start == null) return;
+    const v = this.video;
+    const ended = v.ended; // a hovered notice can outlast a short tail after the skip
+    this._muteKeep.add(start); // this time it plays through
+    this._muteIdx = -1;        // so landing in it shows "muted until" again
+    if (this._seekTo(start) == null) return;
+    if (ended) {
+      this._intentPlaying = true;
+      v.play().catch(() => {});
+    }
+  }
+
+  _showSkipNotice() {
+    const n = this.skipNotice;
+    n.hidden = false;
+    // Lay out the unhidden, transparent state first so .show fades in. Not a
+    // requestAnimationFrame: that never runs in a hidden tab, and playback
+    // (and so skipping) carries on in one.
+    void n.offsetWidth;
+    n.classList.add("show");
+    this._armSkipNotice(SKIP_NOTICE_MS);
+  }
+
+  _armSkipNotice(ms) {
+    clearTimeout(this._skipTimer);
+    this._skipTimer = setTimeout(() => this._hideSkipNotice(), ms);
+  }
+
+  _hideSkipNotice() {
+    clearTimeout(this._skipTimer);
+    const n = this.skipNotice;
+    if (n.hidden) return;
+    n.classList.remove("show");
+    this._skipTimer = setTimeout(() => { n.hidden = true; }, 250);
   }
 
   _ratioFromEvent(e) {
