@@ -1,0 +1,24 @@
+# TwitchSync's front door on the Debian server: plain HTTP, home network only, a username
+# and password for everything. The same arrangement as KyTube's (see that repository's
+# deploy/debian/Caddyfile for the reasoning behind plain HTTP).
+
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	# Only the house. Docker publishes the port on every interface, in front of ufw, so this
+	# is the check that holds.
+	@outside not remote_ip private_ranges
+	abort @outside
+
+	# The password: one basic_auth block with a bcrypt hash, mounted by docker-compose.yml.
+	# The repository never holds a hash.
+	import /etc/caddy/auth.caddyfile
+
+	# TwitchSync binds 127.0.0.1 only, and that is left alone. Caddy shares the TwitchSync
+	# container's network namespace (network_mode in docker-compose.yml), so this loopback
+	# address is TwitchSync's own, and nothing but Caddy can reach it.
+	reverse_proxy 127.0.0.1:8710
+}

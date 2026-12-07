@@ -1,0 +1,55 @@
+# TwitchSync for the whole house, on the Debian home server.
+#
+#   docker compose -f deploy/debian/docker-compose.yml up -d --build    build and start
+#   docker compose -f deploy/debian/docker-compose.yml restart twitchsync   after a git pull
+#   docker compose -f deploy/debian/docker-compose.yml logs -f twitchsync
+#
+# Reached at http://<server>:8710/ from the home network, behind a username and password.
+# Two containers that share one network namespace: TwitchSync, which listens on 127.0.0.1
+# only (as it always has), and Caddy, which asks for the password and proxies to it.
+
+name: twitchsync
+
+services:
+  twitchsync:
+    build:
+      context: .
+    image: twitchsync:local
+    # Both come back by themselves when the machine boots (Docker is enabled and starts after
+    # the NFS mounts).
+    restart: unless-stopped
+    # tini as PID 1, so a stop reaches Python as an ordinary SIGTERM instead of waiting out
+    # the ten second grace period.
+    init: true
+    # dell on this host, so what TwitchSync writes into the checkout is dell's.
+    user: "1000:1000"
+    environment:
+      TZ: America/Denver
+      HOME: /tmp
+    volumes:
+      # The checkout is the app and its data folder (see Dockerfile).
+      - ../..:/app
+      # The VODs: a folder of the Synology's SHARE1821 share (NFS, /etc/fstab), read-only and
+      # at the same path as on the host. TwitchSync only reads VODs, so nothing here can
+      # change a file on the NAS. More folders: bind them here the same way, then add them
+      # with the Folders button on the library page.
+      - /mnt/SHARE1821/VODs:/mnt/SHARE1821/VODs:ro
+    # --dir is the always-scanned library folder; without it that would be /app.
+    command: ["python3", "server.py", "--no-open", "--port", "8710", "--dir", "/mnt/SHARE1821/VODs"]
+    # The one published port. It belongs to this service because Caddy lives in this
+    # service's network namespace; what answers on it is Caddy's port 80.
+    ports:
+      - "8710:80"
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    depends_on:
+      - twitchsync
+    network_mode: "service:twitchsync"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The house's one login: the basic_auth block KyTube's install.sh wrote. A new
+      # password there (KyTube's install.sh --password) applies here after
+      # `docker compose -f deploy/debian/docker-compose.yml restart caddy`.
+      - /home/dell/.config/kytube/caddy-auth.caddyfile:/etc/caddy/auth.caddyfile:ro
