@@ -189,7 +189,7 @@ A VOD's chat file carries its own emote pictures, but it can be missing some.
 The server fills the gaps from `emote-cache/`, which holds the 7TV, BTTV and
 FFZ channel emotes of every streamer in the library plus the three services'
 global emotes. A running server refreshes the cache in the background, 30
-seconds after it starts and then daily, so a newly added streamer or a newly
+seconds after it starts and then every 30 days, so a newly added streamer or a newly
 added emote turns up on its own. A refresh downloads only what is new, and the
 cache only grows: an emote a channel drops stays, since older VODs' chat still
 uses it. Without a network a refresh changes nothing and retries within the
@@ -252,7 +252,7 @@ a `start` line with no matching end line is the job still running.
 MP4s keep their index at the end of the file), and `/chat?v=<id>` streams
 the chat JSON. `/api/videos` lists VODs and unpaired files, reading only the
 first 64 KB of each JSON for its metadata, while `/api/chat-check` and
-`/api/muted` report the two background passes. A third, the daily emote
+`/api/muted` report the two background passes. A third, the monthly emote
 refresh, is the server's only outbound traffic. The frontend (`static/`) is
 vanilla ES modules: the chat engine indexes message timestamps into a typed
 array, binary-searches it on every seek, and appends messages on `timeupdate`,

@@ -23,18 +23,20 @@ How it fits together:
 - **What TwitchSync writes** (`folders.json`, `thumb-cache/`, `emote-cache/`,
   `chat-check.json`, `mute-scan.json`, `burned-chat.json`) lands in the checkout, owned by
   dell, and is already in `.gitignore`.
-- **Emotes refresh themselves:** 30 seconds after TwitchSync starts and daily after that,
+- **Emotes refresh themselves:** 30 seconds after TwitchSync starts and every 30 days after that,
   it fetches the 7TV, BTTV and FFZ emote lists for the library's streamers and adds what is
   new to `emote-cache/`. That is the container's only outbound traffic. The `--sync-emotes`
   line below does the same at once, with a report.
 - **Boot:** both containers are `restart: unless-stopped`, and Docker on this host starts
-  after the NFS mounts. If the NAS was off at boot, restart `twitchsync` once it is back.
+  after the NFS mounts. If the NAS was off at boot, recreate both containers once it is back
+  (`up -d --force-recreate`). Caddy lives in `twitchsync`'s network, so restarting
+  `twitchsync` alone, or both with `restart`, leaves Caddy down.
 
 ```bash
 cd ~/Documents/GitHub/TwitchSync
 docker compose -f deploy/debian/docker-compose.yml ps
 docker compose -f deploy/debian/docker-compose.yml logs -f twitchsync
-git pull --ff-only && docker compose -f deploy/debian/docker-compose.yml restart twitchsync   # update the app
+git pull --ff-only && docker compose -f deploy/debian/docker-compose.yml up -d --force-recreate   # update the app
 docker compose -f deploy/debian/docker-compose.yml up -d --build                              # after a Dockerfile change
 docker compose -f deploy/debian/docker-compose.yml exec twitchsync python3 server.py --sync-emotes --dir /mnt/SHARE1821/VODs
 docker compose -f deploy/debian/docker-compose.yml down --rmi local                           # remove it; the checkout stays

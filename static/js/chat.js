@@ -344,7 +344,7 @@ export class Chat {
     this.loadBox.hidden = false;
     this.errBox.hidden = true;
     this._setProgress("Downloading chat…", 0);
-    // The server's emote cache (7TV/BTTV/FFZ, refreshed daily in the background)
+    // The server's emote cache (7TV/BTTV/FFZ, refreshed monthly in the background)
     // fills in emotes missing from this VOD's embedded set. Fetched afresh with
     // each chat download; an absent cache resolves to null and costs nothing.
     const manifestP = fetch("/emotes/manifest.json")

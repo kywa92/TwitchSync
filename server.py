@@ -24,7 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request  # only the emote sync: --sync-emotes and the daily background refresh
+import urllib.request  # only the emote sync: --sync-emotes and the monthly background refresh
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1885,14 +1885,14 @@ class Handler(BaseHTTPRequestHandler):
 # Each library streamer's 7TV, BTTV and FFZ channel emotes, plus the three
 # global sets, downloaded into emote-cache/ with a manifest.json the chat
 # renderer reads to fill gaps in a VOD's own embedded emotes. A running server
-# refreshes it in the background at startup and then daily, so a new streamer
+# refreshes it in the background at startup and then every 30 days, so a new streamer
 # or a newly added emote turns up without anyone remembering a command;
 # `--sync-emotes` does one refresh now and exits. The cache only grows: an
 # emote that leaves a channel's set stays, because older VODs' chat still uses
 # it. Serving never touches the network - a chat load reads only the cache.
 
 EMOTE_HEADERS = {"User-Agent": "TwitchSync/" + APP_VERSION}
-EMOTE_REFRESH_SEC = 24 * 3600  # how often a running server refreshes the cache
+EMOTE_REFRESH_SEC = 30 * 24 * 3600  # 30 days: how often a running server refreshes the cache
 EMOTE_RETRY_SEC = 3600         # sooner after a refresh that had no network or no library
 EMOTE_FIRST_DELAY = 30         # after startup, so the startup log reads in order
 
@@ -2329,7 +2329,7 @@ def _emote_sync_worker(httpd):
         except Exception as e:  # a background crash must never take the server down
             log("emotes: refresh failed (%s)" % e)
         # No network, or no chat files to name a channel (the NAS not mounted
-        # yet): try again within the hour rather than tomorrow.
+        # yet): try again within the hour rather than next month.
         time.sleep(EMOTE_REFRESH_SEC if status == 0 and streamers else EMOTE_RETRY_SEC)
 
 
@@ -2453,7 +2453,7 @@ def main():
     ap.add_argument("--no-open", action="store_true", help="don't open the browser automatically")
     ap.add_argument("--sync-emotes", action="store_true",
                     help="refresh emote-cache/ from 7TV, BTTV and FFZ for the library's streamers "
-                         "now, and exit (a running server also does this daily)")
+                         "now, and exit (a running server also does this monthly)")
     ap.add_argument("--no-emote-refresh", action="store_true",
                     help="don't refresh emote-cache/ in the background; the server then never "
                          "touches the network")
@@ -2510,7 +2510,7 @@ def main():
                                else "disabled (ffmpeg not found)"), flush=True)
     print("  emotes: %s" % ("off (--no-emote-refresh): emote-cache/ is used as it is"
                             if args.no_emote_refresh else
-                            "refreshed from 7TV, BTTV and FFZ in the background, daily"), flush=True)
+                            "refreshed from 7TV, BTTV and FFZ in the background, monthly"), flush=True)
     print("  -> %s  (Ctrl-C to stop)" % url, flush=True)
     if not args.no_open:
         threading.Timer(0.3, webbrowser.open, args=(url,)).start()
